@@ -101,7 +101,7 @@ class InstallerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="tst-inst-")
         self.root = Path(self.temp.name).resolve()
-        self.project = self.root / "project space '한글' & literal-$(id)"
+        self.project = self.root / "project space 'café' & literal-$(id)"
         self.project.mkdir()
         self.user_dir = self.root / "test-user"
         self.user_dir.mkdir()
@@ -140,7 +140,7 @@ class InstallerTest(unittest.TestCase):
         self.cli = self.root / "tailscale 'quote' & $(id)"
         self.cli.write_text("#!/bin/sh\nexit 0\n")
         self.cli.chmod(0o755)
-        self.app_parent = self.root / "Applications space '사용자' & $(id)"
+        self.app_parent = self.root / "Applications space 'üser' & $(id)"
         self.app_parent.mkdir()
         self.app = self.app_parent / "TailscaleTray.app"
         self.agent = self.user_dir / "Library/LaunchAgents" / (BUNDLE_ID + ".plist")
@@ -185,7 +185,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(info["TSTailscaleBinary"], str(self.cli))
         self.assertEqual(info["TSSocketPath"], str(self.good_socket))
         self.assertEqual(info["CFBundleIdentifier"], BUNDLE_ID)
-        self.assertEqual(info["CFBundleShortVersionString"], "2.0.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "2.1.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "13.0")
         self.assertTrue(info["LSUIElement"])
         compile_args = next(args for args in self.calls("xcrun") if "-o" in args)

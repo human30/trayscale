@@ -1,6 +1,4 @@
-# TailscaleTray (`trayscale`) 2.0.0
-
-> 한국어 문서는 [README_KO.md](README_KO.md)를 참고하세요.
+# TailscaleTray (`trayscale`) 2.1.0
 
 A lightweight native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon, adding quick connection controls, Exit Node switching, and Taildrop file sending/auto-receiving.
 
@@ -11,7 +9,31 @@ A lightweight native macOS menu bar helper for the open-source `tailscale` CLI a
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
-## Quick Install
+## Install with Homebrew (Recommended)
+
+Make sure the open-source `tailscale` formula and daemon are installed and running, and grant your user operator permissions if you want Taildrop receive / settings controls without `sudo`:
+
+```bash
+brew install tailscale
+sudo brew services start tailscale
+sudo tailscale set --operator=$USER
+```
+
+Then install and start TailscaleTray from the Homebrew tap:
+
+```bash
+brew tap human30/tap
+brew install trayscale
+brew services start trayscale
+```
+
+Common Homebrew commands:
+
+- Launch manually once: `trayscale`
+- Upgrade to a new release: `brew upgrade trayscale && brew services restart trayscale`
+- Stop background service: `brew services stop trayscale`
+
+## Install from Source (Alternative)
 
 ```bash
 git clone https://github.com/human30/trayscale.git
@@ -60,7 +82,7 @@ Updates compile and verify the new bundle in a staging directory before graceful
 ## Features
 
 ### Sending Files (Taildrop)
-- Drag and drop files from Finder onto the menu bar icon, or choose **Taildrop 파일 보내기** from the menu.
+- Drag and drop files from Finder onto the menu bar icon, or choose **Send Files via Taildrop** from the menu.
 - Lists devices owned by your account (online peers first) and respects `TaildropTarget` availability reasons.
 - Excludes folders (suggests zipping), symlinks, and unreadable/non-regular files while sending valid files in mixed drops.
 - Supports IPv6 targets (`[IPv6]:`) and passes paths as individual arguments after `--` (never via shell interpolation).
@@ -68,17 +90,17 @@ Updates compile and verify the new bundle in a staging directory before graceful
 
 ### Receiving Files (Taildrop)
 - Auto-receive is enabled by default and can be toggled in the menu (persisted in `UserDefaults`).
-- Default destination is `~/Downloads` (configurable via **받을 폴더 선택…**).
+- Default destination is `~/Downloads` (configurable via **Choose Download Folder…**).
 - Uses a single cancellable LocalAPI long poll (`/localapi/v0/files/?waitsec=25`) instead of noisy CLI polling, and pauses during sleep.
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
 
 ### Connection & Exit Nodes
-- Toggle connection (`tailscale up` / `down`), pick Exit Nodes, and toggle **Allow LAN Access** independently without clobbering existing preferences.
+- Toggle connection (`tailscale up` / `down`), pick Exit Nodes, and toggle **Allow Local LAN Access** independently without clobbering existing preferences.
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 
 ## Troubleshooting
 
-Open **설치 정보… / 연결·권한 상태 확인…** from the menu to inspect the active CLI path, socket path, download folder, backend state, and recent errors.
+Open **Installation Info…** (or **Check Connection & Permissions…** when an error is active) from the menu to inspect the active CLI path, socket path, download folder, backend state, and recent errors.
 
 | Symptom | What to check |
 |---|---|

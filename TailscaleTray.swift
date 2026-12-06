@@ -203,8 +203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if geteuid() == 0 {
             let alert = NSAlert()
-            alert.messageText = "일반 사용자로 실행해 주세요"
-            alert.informativeText = "TailscaleTray는 sudo/root로 실행하지 않습니다. 필요한 데몬 권한은 tailscaled의 operator 설정으로 관리해 주세요."
+            alert.messageText = "Please run as a regular user"
+            alert.informativeText = "Do not run TailscaleTray with sudo or as root. Manage daemon permissions via the tailscaled operator setting instead."
             alert.runModal()
             NSApp.terminate(nil)
             return
@@ -214,8 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
             if existing.bundleURL?.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath() {
                 let alert = NSAlert()
-                alert.messageText = "다른 위치의 TailscaleTray가 실행 중입니다"
-                alert.informativeText = "기존 앱을 메뉴에서 종료한 뒤 이 앱을 다시 실행해 주세요. 두 앱이 같은 수신함을 동시에 처리하지 않도록 한 번에 하나만 실행합니다."
+                alert.messageText = "Another TailscaleTray instance is already running"
+                alert.informativeText = "Please quit the running app from its menu and relaunch this one. Only one instance may run at a time so two apps do not access the same inbox simultaneously."
                 alert.runModal()
             }
             existing.activate(options: [.activateIgnoringOtherApps])
@@ -227,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             client = TailscaleClient(configuration: try RuntimeConfiguration.load())
         } catch {
             let alert = NSAlert()
-            alert.messageText = "TailscaleTray 설정을 확인해 주세요"
+            alert.messageText = "Please check TailscaleTray configuration"
             alert.informativeText = error.localizedDescription
             alert.alertStyle = .critical
             alert.runModal()
@@ -399,9 +399,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.image = icon
         button.title = icon == nil ? "TS" : ""
         button.highlight(hovering || openMenu != nil)
-        let state = daemonReachable ? (running ? "연결됨" : "연결 끊김") : "데몬 연결 확인 중"
+        let state = daemonReachable ? (running ? "Connected" : "Disconnected") : "Checking daemon connection"
         let transfers = sends.count + (receiveToken == nil ? 0 : 1)
-        button.toolTip = "Tailscale: \(state)" + (transfers > 0 ? " · 전송 \(transfers)건" : "")
+        let transferSuffix = transfers > 0 ? " · \(transfers) \(transfers == 1 ? "transfer" : "transfers")" : ""
+        button.toolTip = "Tailscale: \(state)\(transferSuffix)"
         button.setAccessibilityLabel(button.toolTip ?? "Tailscale")
     }
 
@@ -450,15 +451,15 @@ private extension AppDelegate {
         menu.removeAllItems()
         let ip = status?.selfNode?.tailscaleIPs?.first ?? "-"
         let headline: String
-        if !daemonReachable { headline = refreshing ? "Tailscale 상태 확인 중…" : "tailscaled에 연결할 수 없음" }
-        else { headline = running ? "연결됨 · \(ip)" : "연결 끊김 · \(status?.backendState ?? "Unknown")" }
+        if !daemonReachable { headline = refreshing ? "Checking Tailscale status…" : "Unable to connect to tailscaled" }
+        else { headline = running ? "Connected · \(ip)" : "Disconnected · \(status?.backendState ?? "Unknown")" }
         menu.addItem(item(headline))
-        let toggle = item(controlToken == nil ? (running ? "Tailscale 연결 해제" : "Tailscale 연결") : "설정 변경 중…",
+        let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : "Updating settings…",
                           #selector(toggleConnection), enabled: daemonReachable && controlToken == nil)
         menu.addItem(toggle)
         if let url = authURL {
-            menu.addItem(item("로그인 계속하기…", #selector(openLogin)))
-            menu.items.last?.toolTip = "\(url.host ?? "Tailscale")에서 로그인"
+            menu.addItem(item("Continue Sign In…", #selector(openLogin)))
+            menu.items.last?.toolTip = "Sign in at \(url.host ?? "Tailscale")"
         }
         menu.addItem(.separator())
 
@@ -467,13 +468,13 @@ private extension AppDelegate {
             exitMenu.autoenablesItems = false
             let exitNodes = peers.filter { $0.exitNodeOption == true }
             let active = peers.first { $0.exitNode == true }
-            let none = item("사용 안 함", #selector(selectExitNode(_:)), enabled: controlToken == nil)
-            none.representedObject = TransferTarget(name: "사용 안 함", address: "")
+            let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil)
+            none.representedObject = TransferTarget(name: "None", address: "")
             none.state = (preferences?.hasExitNode ?? (active != nil)) ? .off : .on
             exitMenu.addItem(none)
             if !exitNodes.isEmpty { exitMenu.addItem(.separator()) }
             for peer in exitNodes {
-                let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · 오프라인")
+                let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
                 let entry = item(title, #selector(selectExitNode(_:)),
                                  enabled: controlToken == nil && (peer.online == true || peer.exitNode == true))
                 entry.representedObject = TransferTarget(name: peer.displayName, address: peer.primaryAddress)
@@ -481,17 +482,17 @@ private extension AppDelegate {
                 exitMenu.addItem(entry)
             }
             exitMenu.addItem(.separator())
-            let lan = item("Exit Node 사용 중 로컬 LAN 접근", #selector(toggleLANAccess),
+            let lan = item("Allow Local LAN Access", #selector(toggleLANAccess),
                            enabled: controlToken == nil && preferences?.exitNodeAllowLANAccess != nil && preferences?.hasExitNode == true)
             lan.state = preferences?.exitNodeAllowLANAccess == true ? .on : .off
-            lan.toolTip = preferenceError ?? "Exit Node 선택과 별개로 이 설정만 변경합니다."
+            lan.toolTip = preferenceError ?? "Changes only LAN access without modifying the selected Exit Node."
             exitMenu.addItem(lan)
             appendRoot(active.map { "Exit Node: \(cleanLabel($0.displayName))" } ??
-                       (preferences?.hasExitNode == true ? "Exit Node: 설정됨" : "Exit Node: 사용 안 함"), submenu: exitMenu, to: menu)
+                       (preferences?.hasExitNode == true ? "Exit Node: Active" : "Exit Node: None"), submenu: exitMenu, to: menu)
 
             let sendMenu = NSMenu()
             sendMenu.autoenablesItems = false
-            if ownPeers.isEmpty { sendMenu.addItem(item("내 계정의 전송 대상 기기 없음")) }
+            if ownPeers.isEmpty { sendMenu.addItem(item("No eligible devices on your account")) }
             for peer in ownPeers {
                 let reason = peer.taildropUnavailableReason
                 let entry = item(peerMenuTitle(peer), #selector(selectFiles(_:)), enabled: reason == nil)
@@ -499,42 +500,42 @@ private extension AppDelegate {
                 entry.toolTip = reason ?? peer.primaryAddress
                 sendMenu.addItem(entry)
             }
-            appendRoot("Taildrop 파일 보내기", submenu: sendMenu, to: menu)
+            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu)
             menu.addItem(.separator())
         }
 
-        let auto = item("Taildrop 자동 수신", #selector(toggleAutoReceive))
+        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive))
         auto.state = autoReceiveEnabled ? .on : .off
         menu.addItem(auto)
-        menu.addItem(item(receiveToken == nil ? "수신함 지금 확인" : "수신 중 · 완료 후 다시 확인",
+        menu.addItem(item(receiveToken == nil ? "Check Inbox Now" : "Receiving · Check Again When Done",
                           #selector(receiveNow), enabled: daemonReachable && running))
-        menu.addItem(item("받을 폴더 선택…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil))
-        menu.addItem(item("받는 폴더 열기", #selector(openDownloadDirectory)))
+        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil))
+        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory)))
         menu.items.last?.toolTip = downloadDirectory.path
         if !sends.isEmpty || receiveToken != nil {
             let transfers = NSMenu()
             transfers.autoenablesItems = false
             for (id, value) in sends.sorted(by: { $0.value.0 < $1.value.0 }) {
-                let cancel = item("\(cleanLabel(value.0)) 전송 취소", #selector(cancelSend(_:)))
+                let cancel = item("Cancel Send to \(cleanLabel(value.0))", #selector(cancelSend(_:)))
                 cancel.representedObject = id.uuidString
                 transfers.addItem(cancel)
             }
-            if receiveToken != nil { transfers.addItem(item("현재 수신 취소", #selector(cancelReceive))) }
-            appendRoot("진행 중인 전송", submenu: transfers, to: menu)
+            if receiveToken != nil { transfers.addItem(item("Cancel Current Receive", #selector(cancelReceive))) }
+            appendRoot("Active Transfers", submenu: transfers, to: menu)
         }
         menu.addItem(.separator())
-        menu.addItem(item("상태 새로고침", #selector(refreshNow), enabled: !refreshing))
-        menu.addItem(item("이벤트 연결 다시 시작", #selector(reconnectWatcher)))
+        menu.addItem(item("Refresh Status", #selector(refreshNow), enabled: !refreshing))
+        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher)))
         if watchError != nil || lastInboxError != nil || preferenceError != nil {
-            menu.addItem(item("연결·권한 상태 확인…", #selector(showDiagnostics)))
+            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics)))
         } else {
-            menu.addItem(item("설치 정보…", #selector(showDiagnostics)))
+            menu.addItem(item("Installation Info…", #selector(showDiagnostics)))
         }
         if let notice = lastNotice {
-            menu.addItem(item("최근 결과: \(cleanLabel(notice.title))", #selector(showLastNotice)))
+            menu.addItem(item("Last Notice: \(cleanLabel(notice.title))", #selector(showLastNotice)))
         }
         menu.addItem(.separator())
-        let quit = item("TailscaleTray 종료", #selector(quitApp))
+        let quit = item("Quit TailscaleTray", #selector(quitApp))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
     }
@@ -560,18 +561,18 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "버전: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0")",
             "CLI: \(client.configuration.tailscalePath)",
-            "소켓: \(client.configuration.socketPath)",
-            "받는 폴더: \(downloadDirectory.path)",
-            "백엔드: \(status?.backendState ?? "조회 전")",
-            "이벤트 감시: \(watchError == nil ? "정상 또는 연결 중" : "재연결 중")"
+            "Socket: \(client.configuration.socketPath)",
+            "Download Folder: \(downloadDirectory.path)",
+            "Backend: \(status?.backendState ?? "Pending")",
+            "Event Stream: \(watchError == nil ? "Connected or connecting" : "Reconnecting")"
         ]
-        if let error = watchError { lines.append("이벤트/상태 오류: \(error)") }
-        if let error = preferenceError { lines.append("설정 조회 오류: \(error)") }
-        if let error = lastInboxError { lines.append("수신 오류: \(error)") }
-        lines.append("파일 수신과 설정 변경에는 해당 데몬의 operator 권한이 필요합니다.")
-        showAlert("TailscaleTray 설치·연결 정보", lines.joined(separator: "\n\n"))
+        if let error = watchError { lines.append("Event/Status Error: \(error)") }
+        if let error = preferenceError { lines.append("Preferences Error: \(error)") }
+        if let error = lastInboxError { lines.append("Receive Error: \(error)") }
+        lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
+        showAlert("TailscaleTray Installation & Connection Info", lines.joined(separator: "\n\n"))
     }
 
     func showAlert(_ title: String, _ message: String) {
@@ -580,7 +581,7 @@ private extension AppDelegate {
             let alert = NSAlert()
             alert.messageText = title
             alert.informativeText = String(message.prefix(5000))
-            alert.addButton(withTitle: "확인")
+            alert.addButton(withTitle: "OK")
             alert.runModal()
         }
     }
@@ -592,23 +593,23 @@ private extension AppDelegate {
 
     @objc func toggleConnection() {
         runControl(running ? ["down"] : ["up"],
-                   successTitle: running ? "Tailscale 연결 해제" : "Tailscale 연결 요청",
-                   successMessage: running ? "연결을 해제했습니다." : "연결 상태를 갱신합니다.")
+                   successTitle: running ? "Tailscale Disconnected" : "Tailscale Connection Requested",
+                   successMessage: running ? "Disconnected from Tailscale." : "Updating connection status.")
     }
 
     @objc func selectExitNode(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? TransferTarget else { return }
         // Deliberately omit --exit-node-allow-lan-access: preserve the current preference.
         runControl(["set", "--exit-node=\(target.address)"],
-                   successTitle: "Exit Node 변경",
-                   successMessage: target.address.isEmpty ? "Exit Node를 해제했습니다." : "\(target.name)을 선택했습니다.")
+                   successTitle: "Exit Node Updated",
+                   successMessage: target.address.isEmpty ? "Cleared Exit Node." : "Selected \(target.name).")
     }
 
     @objc func toggleLANAccess() {
         guard let previous = preferences?.exitNodeAllowLANAccess else { return }
         runControl(["set", "--exit-node-allow-lan-access=\(!previous)"],
-                   successTitle: "로컬 LAN 접근 설정",
-                   successMessage: previous ? "로컬 LAN 접근을 껐습니다." : "로컬 LAN 접근을 켰습니다.")
+                   successTitle: "Local LAN Access Updated",
+                   successMessage: previous ? "Disabled local LAN access." : "Enabled local LAN access.")
     }
 
     func runControl(_ args: [String], successTitle: String, successMessage: String) {
@@ -625,12 +626,12 @@ private extension AppDelegate {
                 self.refreshStatus { [weak self] in
                     guard let self else { return }
                     if result.succeeded { self.notify(successTitle, successMessage) }
-                    else if result.cancelled { self.notify("설정 요청 중단", "현재 연결 상태를 다시 확인했습니다.") }
+                    else if result.cancelled { self.notify("Settings Request Cancelled", "Refreshed the current connection status.") }
                     else if self.authURL != nil {
-                        self.notify("Tailscale 로그인 필요", "메뉴에서 ‘로그인 계속하기’를 선택해 주세요.")
+                        self.notify("Tailscale Sign-In Required", "Choose 'Continue Sign In…' from the menu.")
                     } else if result.timedOut {
-                        self.notify("설정 응답 대기 종료", "명령 응답이 늦어 대기를 종료했습니다. 데몬의 연결 시도는 계속될 수 있으니 현재 상태를 확인해 주세요.")
-                    } else { self.notify("Tailscale 설정 실패", result.failureMessage) }
+                        self.notify("Settings Request Timed Out", "Stopped waiting for a response. The daemon may still continue connecting; check the current status.")
+                    } else { self.notify("Tailscale Settings Failed", result.failureMessage) }
                 }
             }
         }
@@ -639,7 +640,7 @@ private extension AppDelegate {
     @objc func chooseDownloadDirectory() {
         guard receiveToken == nil else { return }
         let panel = NSOpenPanel()
-        panel.title = "Taildrop 파일을 받을 폴더 선택"
+        panel.title = "Choose Download Folder for Taildrop Files"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -650,12 +651,12 @@ private extension AppDelegate {
         defaults.set(url.standardizedFileURL.path, forKey: downloadDirectoryKey)
         stopInboxWait()
         ensureInboxWait()
-        notify("받는 폴더 변경", url.path)
+        notify("Download Folder Updated", url.path)
     }
 
     @objc func openDownloadDirectory() {
         if !NSWorkspace.shared.open(downloadDirectory) {
-            showAlert("폴더를 열 수 없습니다", "받을 폴더 선택 메뉴에서 경로와 접근 권한을 확인해 주세요.")
+            showAlert("Unable to Open Folder", "Please verify the path and folder permissions via Choose Download Folder….")
         }
     }
 }
@@ -665,7 +666,7 @@ private extension AppDelegate {
     @objc func selectFiles(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? TransferTarget else { return }
         let panel = NSOpenPanel()
-        panel.title = "\(target.name)에게 보낼 파일 선택"
+        panel.title = "Choose Files to Send to \(target.name)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
@@ -677,7 +678,7 @@ private extension AppDelegate {
     func validateSelection(_ urls: [URL], target: TransferTarget?) {
         guard !terminating else { return }
         guard !validatingSelection else {
-            notify("파일 확인 중", "앞서 선택한 파일을 확인하고 있습니다. 잠시 후 다시 시도해 주세요.")
+            notify("Checking Files", "Already validating previously selected files. Please try again shortly.")
             return
         }
         validatingSelection = true
@@ -690,11 +691,11 @@ private extension AppDelegate {
                 self.validatingSelection = false
                 guard generation == self.dropGeneration else { return }
                 guard !selected.paths.isEmpty else {
-                    self.notify("보낼 수 있는 파일이 없습니다", selected.excluded.prefix(8).joined(separator: "\n"))
+                    self.notify("No Sendable Files", selected.excluded.prefix(8).joined(separator: "\n"))
                     return
                 }
                 if !selected.excluded.isEmpty {
-                    self.notify("일부 항목 제외", selected.excluded.prefix(8).joined(separator: "\n"), system: false)
+                    self.notify("Some Items Excluded", selected.excluded.prefix(8).joined(separator: "\n"), system: false)
                 }
                 if let target { self.send(selected, to: target) }
                 else if self.daemonReachable && self.running { self.showTargetMenu(selected) }
@@ -702,7 +703,7 @@ private extension AppDelegate {
                     self.refreshStatus { [weak self] in
                         guard let self, self.dropGeneration == generation else { return }
                         if self.daemonReachable && self.running { self.showTargetMenu(selected) }
-                        else { self.notify("Taildrop 전송 불가", "Tailscale 연결 상태를 확인해 주세요.") }
+                        else { self.notify("Taildrop Unavailable", "Please check your Tailscale connection.") }
                     }
                 }
             }
@@ -711,19 +712,20 @@ private extension AppDelegate {
 
     func showTargetMenu(_ selection: DropSelection) {
         guard openMenu == nil else {
-            notify("메뉴를 닫고 다시 시도해 주세요", "현재 메뉴를 닫은 뒤 파일을 다시 놓아 주세요.")
+            notify("Close Menu First", "Please close the open menu before dropping files again.")
             return
         }
         let menu = NSMenu()
         let summary = selection.paths.count == 1
             ? cleanLabel(URL(fileURLWithPath: selection.paths[0]).lastPathComponent)
-            : "파일 \(selection.paths.count)개"
-        menu.addItem(item("보낼 기기: \(summary)"))
+            : "\(selection.paths.count) files"
+        menu.addItem(item("Send to: \(summary)"))
         if !selection.excluded.isEmpty {
-            menu.addItem(item("폴더·읽을 수 없는 항목 등 \(selection.excluded.count)개 제외"))
+            let count = selection.excluded.count
+            menu.addItem(item("Excluded \(count) \(count == 1 ? "item" : "items") (folders, unreadable files, etc.)"))
         }
         menu.addItem(.separator())
-        if ownPeers.isEmpty { menu.addItem(item("내 계정의 전송 대상 기기 없음")) }
+        if ownPeers.isEmpty { menu.addItem(item("No eligible devices on your account")) }
         for peer in ownPeers {
             let entry = item(peerMenuTitle(peer), #selector(sendDropped(_:)), enabled: peer.taildropUnavailableReason == nil)
             entry.toolTip = peer.taildropUnavailableReason ?? peer.primaryAddress
@@ -732,7 +734,7 @@ private extension AppDelegate {
             menu.addItem(entry)
         }
         menu.addItem(.separator())
-        menu.addItem(item("취소", #selector(dismissMenu)))
+        menu.addItem(item("Cancel", #selector(dismissMenu)))
         presentMenu(menu)
     }
 
@@ -745,19 +747,24 @@ private extension AppDelegate {
 
     func send(_ selection: DropSelection, to target: TransferTarget) {
         guard !terminating, running, daemonReachable else {
-            notify("Taildrop 전송 불가", "Tailscale이 연결되어 있지 않습니다.")
+            notify("Taildrop Unavailable", "Tailscale is not connected.")
             return
         }
         guard sends.count < 3 else {
-            notify("전송 대기", "현재 3건을 전송 중입니다. 전송 완료 후 다시 시도해 주세요.")
+            notify("Transfer Queue Full", "3 transfers are already in progress. Please try again after one completes.")
             return
         }
         let id = UUID()
         let token = CancellationToken()
         sends[id] = (target.name, token)
         updateIcon()
-        notify("Taildrop 전송 시작", "\(target.name)에게 파일 \(selection.paths.count)개를 보냅니다." +
-               (selection.excluded.isEmpty ? "" : " 제외된 항목 \(selection.excluded.count)개는 전송하지 않습니다."))
+        let count = selection.paths.count
+        let fileLabel = "\(count) \(count == 1 ? "file" : "files")"
+        let excludedCount = selection.excluded.count
+        let excludedNote = excludedCount == 0
+            ? ""
+            : " Excluded \(excludedCount) \(excludedCount == 1 ? "item" : "items")."
+        notify("Taildrop Send Started", "Sending \(fileLabel) to \(target.name)." + excludedNote)
         let currentClient = client!
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let args = ["file", "cp", "--"] + selection.paths + [target.cliDestination]
@@ -767,11 +774,11 @@ private extension AppDelegate {
                 self.sends.removeValue(forKey: id)
                 self.updateIcon()
                 if result.succeeded {
-                    self.notify("Taildrop 전송 완료", "\(target.name)에게 파일 \(selection.paths.count)개를 보냈습니다.")
+                    self.notify("Taildrop Send Complete", "Sent \(fileLabel) to \(target.name).")
                 } else if result.cancelled {
-                    self.notify("Taildrop 전송 중단", "\(target.name) 전송을 중단했습니다. 중단 전에 완료된 파일은 상대 기기에 남을 수 있습니다.")
+                    self.notify("Taildrop Send Cancelled", "Cancelled transfer to \(target.name). Files already delivered may remain on the destination device.")
                 } else {
-                    self.notify("Taildrop 전송 실패", result.failureMessage + "\n여러 파일 중 일부는 이미 전송되었을 수 있습니다.")
+                    self.notify("Taildrop Send Failed", result.failureMessage + "\nSome files in a multi-file transfer may have already been sent.")
                 }
             }
         }
@@ -788,10 +795,13 @@ private extension AppDelegate {
             inboxRetrySeconds = 2
             lastInboxError = nil
             ensureInboxWait()
-            notify("Taildrop 자동 수신 켜짐", "받는 폴더: \(downloadDirectory.path)")
+            notify("Taildrop Auto-Receive Enabled", "Download folder: \(downloadDirectory.path)")
         } else {
             stopInboxWait()
-            notify("Taildrop 자동 수신 꺼짐", receiveToken == nil ? "새 자동 수신을 시작하지 않습니다." : "새 자동 수신을 중지했습니다. 진행 중인 수신은 마저 완료합니다.")
+            notify("Taildrop Auto-Receive Disabled",
+                   receiveToken == nil
+                    ? "New automatic receives are disabled."
+                    : "New automatic receives are disabled. The current receive will finish.")
         }
     }
 
@@ -854,9 +864,9 @@ private extension AppDelegate {
 
     func reportInboxError(_ message: String, manual: Bool) {
         let text = message.contains("403") || message.localizedCaseInsensitiveContains("access denied")
-            ? "Taildrop 수신 권한이 없습니다. 현재 사용자가 이 tailscaled의 operator인지 확인해 주세요.\n\(message)"
+            ? "Taildrop receive access denied. Check that your user is an operator for this tailscaled daemon.\n\(message)"
             : message
-        if manual || lastInboxError != text { notify("Taildrop 수신 확인 실패", text) }
+        if manual || lastInboxError != text { notify("Taildrop Inbox Check Failed", text) }
         lastInboxError = text
     }
 
@@ -864,7 +874,7 @@ private extension AppDelegate {
         guard daemonReachable, running else { return }
         if receiveToken != nil {
             manualReceivePending = true
-            notify("수신 확인 예약", "현재 수신이 끝나면 한 번 더 확인합니다.", system: false)
+            notify("Inbox Check Queued", "Will check the inbox once the current receive finishes.", system: false)
             return
         }
         startReceive(manual: true)
@@ -889,7 +899,7 @@ private extension AppDelegate {
                 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                 guard FileManager.default.isWritableFile(atPath: destination.path) else {
                     throw NSError(domain: "TailscaleTray", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "받는 폴더에 쓸 수 없습니다: \(destination.path). 폴더 접근 권한을 확인해 주세요."])
+                                  userInfo: [NSLocalizedDescriptionKey: "Cannot write to download folder: \(destination.path). Check folder permissions."])
                 }
                 let result = currentClient.runCLI(["file", "get", "--conflict=rename", "--verbose", "--", destination.path],
                                                   timeout: nil, cancellation: token)
@@ -903,7 +913,7 @@ private extension AppDelegate {
                 switch outcome {
                 case .failure(let error):
                     if case TailscaleClientError.cancelled = error {
-                        self.notify("Taildrop 수신 중단", "수신 대기를 중단했습니다.")
+                        self.notify("Taildrop Receive Cancelled", "Stopped waiting for incoming files.")
                     } else {
                         self.reportInboxError(error.localizedDescription, manual: manual)
                         retryAfterError = true
@@ -911,23 +921,24 @@ private extension AppDelegate {
                 case .success(let receipt):
                     if receipt.empty {
                         self.lastInboxError = nil
-                        if manual { self.notify("Taildrop 수신함", "대기 중인 파일이 없습니다.") }
+                        if manual { self.notify("Taildrop Inbox", "No waiting files.") }
                     } else if let result = receipt.result {
                         if result.cancelled {
-                            self.notify("Taildrop 수신 중단", "수신을 중단했습니다. 받는 폴더에 미완성 파일이 남아 있는지 확인해 주세요.")
+                            self.notify("Taildrop Receive Cancelled", "Receive was cancelled. Check the download folder for any partial files.")
                             retryAfterError = true
                         } else if !result.succeeded {
-                            self.reportInboxError(result.failureMessage + "\n일부 파일은 이미 저장되었을 수 있습니다. 받는 폴더를 확인해 주세요.", manual: manual)
+                            self.reportInboxError(result.failureMessage + "\nSome files may have already been saved. Please check the download folder.", manual: manual)
                             retryAfterError = true
                         } else if let summary = receipt.summary {
                             self.lastInboxError = nil
                             self.inboxRetrySeconds = 2
                             if summary.moved > 0 {
-                                self.notify("Taildrop 파일 수신 완료", "파일 \(summary.moved)개를 받았습니다.\n\(destination.path)")
-                            } else if manual { self.notify("Taildrop 수신함", "새로 받은 파일이 없습니다.") }
+                                let receivedLabel = "\(summary.moved) \(summary.moved == 1 ? "file" : "files")"
+                                self.notify("Taildrop Files Received", "Received \(receivedLabel).\n\(destination.path)")
+                            } else if manual { self.notify("Taildrop Inbox", "No new files received.") }
                         } else {
                             // Do not infer a file count from arbitrary CLI output or from exit status alone.
-                            self.notify("Taildrop 수신 명령 완료", "수신 명령은 성공했지만 건수를 확인할 수 없습니다. 받는 폴더를 확인해 주세요.")
+                            self.notify("Taildrop Receive Finished", "The receive command succeeded, but the file count could not be verified. Please check the download folder.")
                         }
                     }
                 }
@@ -946,7 +957,7 @@ private extension AppDelegate {
         autoReceiveEnabled = false
         stopInboxWait()
         receiveToken?.cancel()
-        notify("자동 수신 중지", "현재 수신을 취소합니다. 다시 받으려면 자동 수신을 켜거나 수신함을 수동으로 확인해 주세요.", system: false)
+        notify("Auto-Receive Stopped", "Cancelling the current receive. Re-enable auto-receive or check the inbox manually to receive again.", system: false)
     }
 }
 
@@ -957,21 +968,21 @@ private enum FileSelectionValidator {
         var seen = Set<String>()
         for original in urls {
             guard original.isFileURL else {
-                excluded.append("로컬 파일이 아닌 항목")
+                excluded.append("Not a local file")
                 continue
             }
             let url = original.standardizedFileURL
             let name = url.lastPathComponent.components(separatedBy: .newlines).joined(separator: " ")
             do {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
-                if values.isDirectory == true { excluded.append("\(name): 폴더는 ZIP으로 압축해 주세요."); continue }
-                if values.isSymbolicLink == true { excluded.append("\(name): 링크 대신 실제 파일을 선택해 주세요."); continue }
+                if values.isDirectory == true { excluded.append("\(name): Compress folders to a ZIP archive before sending."); continue }
+                if values.isSymbolicLink == true { excluded.append("\(name): Select the actual file instead of a symbolic link."); continue }
                 guard values.isRegularFile == true, FileManager.default.isReadableFile(atPath: url.path) else {
-                    excluded.append("\(name): 읽을 수 있는 일반 파일이 아닙니다.")
+                    excluded.append("\(name): Not a readable regular file.")
                     continue
                 }
                 if seen.insert(url.path).inserted { paths.append(url.path) }
-            } catch { excluded.append("\(name): 파일 정보에 접근할 수 없습니다.") }
+            } catch { excluded.append("\(name): Unable to access file metadata.") }
         }
         return DropSelection(paths: paths, excluded: excluded)
     }

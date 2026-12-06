@@ -26,15 +26,15 @@ struct RuntimeConfiguration {
 
         guard binary.hasPrefix("/"), !binary.contains("\0"),
               FileManager.default.isExecutableFile(atPath: binary) else {
-            throw TailscaleClientError.configuration("설정된 Tailscale CLI 실행 파일을 찾을 수 없습니다. 설치 설정을 확인해 주세요.")
+            throw TailscaleClientError.configuration("Configured Tailscale CLI executable could not be found. Please check your installation settings.")
         }
         // The socket need not exist yet: starting tailscaled later must recover.
         // Darwin's sockaddr_un.sun_path has room for 104 bytes including NUL.
         guard socket.hasPrefix("/"), !socket.contains("\0"), socket.utf8.count < 104 else {
-            throw TailscaleClientError.configuration("Tailscale 소켓은 104바이트 미만의 절대 경로로 지정해야 합니다.")
+            throw TailscaleClientError.configuration("Tailscale socket must be an absolute path shorter than 104 bytes.")
         }
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/curl") else {
-            throw TailscaleClientError.configuration("macOS 기본 curl 실행 파일을 찾을 수 없습니다.")
+            throw TailscaleClientError.configuration("macOS system curl executable could not be found.")
         }
         return RuntimeConfiguration(tailscalePath: binary, socketPath: socket)
     }
@@ -61,15 +61,15 @@ enum TailscaleClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .configuration(let message), .invalidResponse(let message): return message
-        case .cancelled: return "작업을 취소했습니다."
+        case .cancelled: return "Operation cancelled."
         case .commandFailed(let result): return result.failureMessage
         case .httpStatus(let status, let message):
             let detail = diagnosticText(message)
             if status == 403 {
-                return "Tailscale LocalAPI 접근 권한이 없습니다 (HTTP 403). tailscaled의 operator 설정과 소켓 권한을 확인해 주세요."
+                return "Access denied to Tailscale LocalAPI (HTTP 403). Check the tailscaled operator setting and socket permissions."
                     + (detail.isEmpty ? "" : "\n" + detail)
             }
-            return "Tailscale LocalAPI 오류 (HTTP \(status))" + (detail.isEmpty ? "" : ": " + detail)
+            return "Tailscale LocalAPI error (HTTP \(status))" + (detail.isEmpty ? "" : ": " + detail)
         }
     }
 }
@@ -133,11 +133,11 @@ struct CommandResult {
     var succeeded: Bool { exitCode == 0 && !timedOut && !cancelled }
 
     var failureMessage: String {
-        if cancelled { return "작업을 취소했습니다." }
-        if timedOut { return "명령 실행 시간이 초과되어 중단했습니다." }
+        if cancelled { return "Operation cancelled." }
+        if timedOut { return "Command timed out and was terminated." }
         let detail = diagnosticText(stderr)
-        if !detail.isEmpty { return detail + (outputTruncated ? "\n(출력 일부 생략)" : "") }
-        return "Tailscale 명령이 종료 코드 \(exitCode)로 실패했습니다."
+        if !detail.isEmpty { return detail + (outputTruncated ? "\n(output truncated)" : "") }
+        return "Tailscale command failed with exit code \(exitCode)."
     }
 }
 
@@ -158,7 +158,7 @@ private final class PipeCollector {
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
-            throw TailscaleClientError.invalidResponse("프로세스 출력 파이프를 준비하지 못했습니다.")
+            throw TailscaleClientError.invalidResponse("Failed to prepare process output pipe.")
         }
         let queue = DispatchQueue(label: "local.tailscaletray.pipe.\(UUID().uuidString)", qos: .utility)
         let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
@@ -423,7 +423,7 @@ struct PeerInfo: Decodable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        hostName = try values.decodeIfPresent(String.self, forKey: .hostName) ?? "이름 없는 기기"
+        hostName = try values.decodeIfPresent(String.self, forKey: .hostName) ?? "Unnamed Device"
         dnsName = try values.decodeIfPresent(String.self, forKey: .dnsName)
         tailscaleIPs = try values.decodeIfPresent([String].self, forKey: .tailscaleIPs)
         userID = try values.decodeIfPresent(Int64.self, forKey: .userID)
@@ -454,15 +454,15 @@ struct PeerInfo: Decodable {
         // Older clients omit the field. Offline peers remain selectable because
         // the official CLI probes reachability instead of trusting stale status.
         case nil, 1, 5: return nil
-        case 0: return "전송 가능 여부를 확인할 수 없습니다."
-        case 2: return "네트워크 정보가 아직 준비되지 않았습니다."
-        case 3: return "Tailscale이 연결되어 있지 않습니다."
-        case 4: return "Taildrop 파일 공유가 허용되지 않습니다."
-        case 6: return "이 기기 정보를 찾을 수 없습니다."
-        case 7: return "이 기기는 Taildrop 수신을 지원하지 않습니다."
-        case 8: return "이 기기의 파일 전송 API를 사용할 수 없습니다."
-        case 9: return "현재 사용자 소유 기기가 아닙니다."
-        default: return "이 기기는 현재 Taildrop 대상으로 사용할 수 없습니다."
+        case 0: return "Unable to determine Taildrop availability."
+        case 2: return "Network information is not ready yet."
+        case 3: return "Tailscale is not connected."
+        case 4: return "Taildrop file sharing is not allowed."
+        case 6: return "Unable to find this device's info."
+        case 7: return "This device does not support receiving via Taildrop."
+        case 8: return "This device's file transfer API is unavailable."
+        case 9: return "This device does not belong to your account."
+        default: return "This device is currently unavailable as a Taildrop target."
         }
     }
 }
@@ -556,21 +556,21 @@ final class TailscaleClient {
         if result.cancelled { throw TailscaleClientError.cancelled }
         guard result.succeeded else { throw TailscaleClientError.commandFailed(result) }
         guard !result.outputTruncated else {
-            throw TailscaleClientError.invalidResponse("Tailscale 상태 응답이 출력 크기 제한을 초과했습니다.")
+            throw TailscaleClientError.invalidResponse("Tailscale status response exceeded the output size limit.")
         }
-        return try decode(TailscaleStatus.self, from: Data(result.stdout.utf8), label: "상태")
+        return try decode(TailscaleStatus.self, from: Data(result.stdout.utf8), label: "status")
     }
 
     func preferences() throws -> DaemonPreferences {
         let data = try request(path: "/localapi/v0/prefs", timeout: 8, cancellation: nil)
-        return try decode(DaemonPreferences.self, from: data, label: "설정")
+        return try decode(DaemonPreferences.self, from: data, label: "preferences")
     }
 
     func waitingFiles(waitSeconds: Int = 0, cancellation: CancellationToken? = nil) throws -> [WaitingFile] {
         let wait = max(0, min(waitSeconds, 60))
         let data = try request(path: "/localapi/v0/files/?waitsec=\(wait)",
                                timeout: TimeInterval(wait + 8), cancellation: cancellation)
-        return try decode(Optional<[WaitingFile]>.self, from: data, label: "수신함") ?? []
+        return try decode(Optional<[WaitingFile]>.self, from: data, label: "inbox") ?? []
     }
 
     fileprivate func curlArguments() -> [String] {
@@ -588,11 +588,11 @@ final class TailscaleClient {
         if result.cancelled { throw TailscaleClientError.cancelled }
         guard result.succeeded else { throw TailscaleClientError.commandFailed(result) }
         guard !result.outputTruncated else {
-            throw TailscaleClientError.invalidResponse("Tailscale LocalAPI 응답이 출력 크기 제한을 초과했습니다.")
+            throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
         }
         guard let marker = result.stdout.range(of: statusMarker, options: .backwards),
               let status = Int(result.stdout[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw TailscaleClientError.invalidResponse("Tailscale LocalAPI의 HTTP 상태를 확인하지 못했습니다.")
+            throw TailscaleClientError.invalidResponse("Failed to determine HTTP status from Tailscale LocalAPI.")
         }
         let body = String(result.stdout[..<marker.lowerBound])
         guard status == 200 else {
@@ -605,7 +605,7 @@ final class TailscaleClient {
         do { return try JSONDecoder().decode(type, from: data) }
         catch {
             // Never log preferences JSON: it can contain private daemon fields.
-            throw TailscaleClientError.invalidResponse("Tailscale \(label) 응답을 해석하지 못했습니다. CLI와 데몬 버전을 확인해 주세요.")
+            throw TailscaleClientError.invalidResponse("Failed to decode Tailscale \(label) response. Check CLI and daemon versions.")
         }
     }
 
@@ -619,7 +619,7 @@ final class TailscaleClient {
                 }
             }
             // An unexpected JSON document must not disclose Prefs/private keys.
-            return "서버가 오류 응답을 반환했습니다."
+            return "Daemon returned an error response."
         }
         return diagnosticText(trimmed)
     }
@@ -665,7 +665,7 @@ final class BusStreamDecoder {
                 let delimiter = pending.range(of: Data("\r\n\r\n".utf8))
                     ?? pending.range(of: Data("\n\n".utf8))
                 guard let end = delimiter else {
-                    if pending.count > 32_768 { error = "LocalAPI 응답 헤더가 너무 큽니다." }
+                    if pending.count > 32_768 { error = "LocalAPI response headers are too large." }
                     return []
                 }
                 let header = String(decoding: pending[..<end.lowerBound], as: UTF8.self)
@@ -673,7 +673,7 @@ final class BusStreamDecoder {
                 let firstLine = header.components(separatedBy: .newlines).first ?? ""
                 let words = firstLine.split(separator: " ")
                 guard words.count >= 2, words[0].hasPrefix("HTTP/"), let code = Int(words[1]) else {
-                    error = "LocalAPI 응답 헤더를 해석하지 못했습니다."
+                    error = "Failed to parse LocalAPI response headers."
                     return []
                 }
                 if (100..<200).contains(code) { continue }
@@ -690,7 +690,7 @@ final class BusStreamDecoder {
             let line = pending.subdata(in: pending.startIndex..<newline)
             pending.removeSubrange(pending.startIndex...newline)
             if line.count > maximumLine {
-                error = "LocalAPI 이벤트가 크기 제한을 초과했습니다."
+                error = "LocalAPI event exceeded the size limit."
                 return events
             }
             if line.allSatisfy({ $0 == 13 || $0 == 32 || $0 == 9 }) { continue }
@@ -698,12 +698,12 @@ final class BusStreamDecoder {
                 events.append(try JSONDecoder().decode(IpnNotify.self, from: line))
                 eventCount += 1
             } catch {
-                self.error = "LocalAPI 이벤트 JSON을 해석하지 못했습니다."
+                self.error = "Failed to decode LocalAPI event JSON."
                 return events
             }
         }
         if pending.count > maximumLine {
-            error = "LocalAPI의 미완성 이벤트가 크기 제한을 초과했습니다."
+            error = "Incomplete LocalAPI event exceeded the size limit."
         }
         return events
     }
@@ -711,7 +711,7 @@ final class BusStreamDecoder {
     func expireHandshake() {
         lock.lock()
         let needsCancellation = status == nil && error == nil
-        if needsCancellation { error = "LocalAPI 상태 연결의 응답 시간이 초과되었습니다." }
+        if needsCancellation { error = "Timed out waiting for LocalAPI status stream." }
         lock.unlock()
         if needsCancellation { cancellation.cancel() }
     }
@@ -825,7 +825,7 @@ final class TailscaleBusWatcher {
             }
             let outcome = decoder.outcome()
             let message = outcome.error ?? (result.succeeded
-                ? "Tailscale 상태 연결이 종료되었습니다. 다시 연결합니다."
+                ? "Tailscale status stream closed. Reconnecting."
                 : result.failureMessage)
             callbacks.1?(message)
             _ = retry.wait(timeout: .now() + backoff)

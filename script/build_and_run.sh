@@ -13,17 +13,17 @@ while [ "$#" -gt 0 ]; do
         --logs) LOGS=1; shift ;;
         --no-launch) NO_LAUNCH=1; FORWARD_ARGS+=("$1"); FORWARD_COUNT=$((FORWARD_COUNT + 1)); shift ;;
         --tailscale|--socket)
-            [ "$#" -ge 2 ] || { printf '값이 필요합니다: %s\n' "$1" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { printf 'Missing value for option: %s\n' "$1" >&2; exit 2; }
             FORWARD_ARGS+=("$1" "$2"); FORWARD_COUNT=$((FORWARD_COUNT + 2)); shift 2 ;;
         --help|-h)
-            printf '%s\n' '사용법: ./script/build_and_run.sh [--verify] [--logs] [--no-launch] [--tailscale ABS] [--socket ABS]'
-            printf '%s\n' '프로젝트 dist에 빌드·실행합니다. 사용자 로그인 설정을 변경하지 않습니다.'
+            printf '%s\n' 'Usage: ./script/build_and_run.sh [--verify] [--logs] [--no-launch] [--tailscale ABS] [--socket ABS]'
+            printf '%s\n' 'Builds and runs in project dist/ without modifying user login settings.'
             exit 0 ;;
-        *) printf '알 수 없는 옵션: %s\n' "$1" >&2; exit 2 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
 if [ "$NO_LAUNCH" -eq 1 ] && { [ "$VERIFY" -eq 1 ] || [ "$LOGS" -eq 1 ]; }; then
-    printf '%s\n' '--no-launch와 --verify/--logs는 함께 사용할 수 없습니다.' >&2
+    printf '%s\n' '--no-launch cannot be combined with --verify or --logs.' >&2
     exit 2
 fi
 # Bash 3.2 with nounset rejects expansion of an empty array.
@@ -44,16 +44,16 @@ function run(argv) {
         for (let i = 0; i < apps.count; i++) {
             const app = apps.objectAtIndex(i);
             if (app.bundleURL && ObjC.unwrap(app.bundleURL.path.stringByStandardizingPath.stringByResolvingSymlinksInPath) === expected) {
-                return '실행 확인: ' + expected;
+                return 'Verified running: ' + expected;
             }
         }
         $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.2));
     } while (Date.now() < deadline);
-    throw new Error('빌드는 완료됐지만 10초 안에 해당 경로의 앱 실행을 확인하지 못했습니다.');
+    throw new Error('Build succeeded, but the running app at the expected path could not be verified within 10 seconds.');
 }
 JXA
 fi
 if [ "$LOGS" -eq 1 ]; then
-    printf '%s\n' '앱 로그를 표시합니다. 종료하려면 Ctrl+C를 누르세요.'
+    printf '%s\n' 'Streaming app logs. Press Ctrl+C to stop.'
     /usr/bin/log stream --style compact --level info --predicate 'subsystem == "local.tailscaletray.app"'
 fi
