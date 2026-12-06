@@ -185,7 +185,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(info["TSTailscaleBinary"], str(self.cli))
         self.assertEqual(info["TSSocketPath"], str(self.good_socket))
         self.assertEqual(info["CFBundleIdentifier"], BUNDLE_ID)
-        self.assertEqual(info["CFBundleShortVersionString"], "2.2.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "2.3.0")
+        self.assertEqual(info["CFBundleVersion"], "2.3.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "13.0")
         self.assertTrue(info["LSUIElement"])
         compile_args = next(args for args in self.calls("xcrun") if "-o" in args)
@@ -195,6 +196,29 @@ class InstallerTest(unittest.TestCase):
         self.assertIn(str(self.project / "TrayscaleCore.swift"), compile_args)
         self.assertTrue(all(args[0] == "--disable" for args in self.calls("curl")))
         self.assertFalse(self.agent.exists())
+
+    def test_warns_only_for_identified_legacy_app_or_agent(self):
+        legacy_id = "local.tailscaletray.app"
+        info = self.app_parent / "TailscaleTray.app/Contents/Info.plist"
+        agent = self.agent.with_name(legacy_id + ".plist")
+        info.parent.mkdir(parents=True)
+        agent.parent.mkdir(parents=True)
+        for app_id, label, warn in [
+            (legacy_id, None, True), (None, legacy_id, True),
+            (legacy_id, legacy_id, True), ("other.app", "other.agent", False),
+        ]:
+            with self.subTest(app_id=app_id, label=label):
+                for path, key, value in [(info, "CFBundleIdentifier", app_id), (agent, "Label", label)]:
+                    if value is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(plistlib.dumps({key: value}))
+                result = self.invoke("--no-launch")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("legacy TailscaleTray" in result.stderr, warn)
+                if warn:
+                    self.assertIn("Warning:", result.stderr)
+                    self.assertIn("Taildrop inbox", result.stderr)
 
     def test_update_backs_up_and_preserves_login_without_auto_launch(self):
         self.existing_app()

@@ -1,6 +1,6 @@
-# Trayscale 2.2.0
+# Trayscale 2.3.0
 
-A lightweight native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon, adding quick connection controls, Exit Node switching, and Taildrop file sending/auto-receiving.
+A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, and send or automatically receive Taildrop files.
 
 ## Scope & Requirements
 
@@ -79,6 +79,12 @@ Selected CLI and socket paths are recorded in the app bundle's `Info.plist`, and
 
 Updates compile and verify the new bundle in a staging directory before gracefully stopping and backing up the previous version (`Trayscale.backup.<timestamp>.<rand>`). If replacement fails, the previous app and LaunchAgent are restored automatically.
 
+### Migrating from TailscaleTray
+
+On first startup, Trayscale imports the Taildrop auto-receive setting and absolute download folder path from the legacy `TailscaleTray` app (`local.tailscaletray.app`). It copies each setting only if Trayscale has no value for it. Later launches use Trayscale's own preferences.
+
+If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, activates the legacy app, and exits before opening the shared Taildrop inbox. Quit TailscaleTray from its menu bar icon, then reopen Trayscale. The installer warns if it finds the legacy app in the installation directory or its user LaunchAgent. Remove the old app and `~/Library/LaunchAgents/local.tailscaletray.app.plist` to prevent a later login from starting both.
+
 ## Features
 
 ### Sending Files (Taildrop)
@@ -95,7 +101,10 @@ Updates compile and verify the new bundle in a staging directory before graceful
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
 
 ### Connection & Exit Nodes
-- Toggle connection (`tailscale up` / `down`), pick Exit Nodes, and toggle **Allow Local LAN Access** independently without clobbering existing preferences.
+
+- Use **Connect Tailscale** or **Disconnect Tailscale** to run `tailscale up` or `tailscale down`.
+- **Advertise as Exit Node** lets other devices route traffic through this Mac. Open-source macOS `tailscaled` supports advertising. Enable the toggle, then approve the Mac as an Exit Node in the Tailscale admin console unless your tailnet policy approves it automatically. The menu shows **Pending Approval** while the daemon advertises a default route and reports that the Mac is not yet an Exit Node option. [Tailscale Exit Node guide](https://tailscale.com/docs/features/exit-nodes)
+- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. Select a peer to request it, or **None** to clear it. Clearing an Exit Node may drop the Mac's default route and interrupt internet access. **Allow Local LAN Access** changes LAN access independently of the selected peer. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 
 ## Troubleshooting
@@ -139,6 +148,12 @@ Stream app logs (operation titles only; never logs paths, URLs, or CLI output):
 ```bash
 bash script/build_and_run.sh --logs
 ```
+
+GitHub Actions runs the test suite, compiles the full app, and verifies `SHA256SUMS` on macOS 15 for pushes to `main` and for pull requests. [CI workflow](.github/workflows/ci.yml)
+
+## License
+
+Trayscale is available under the MIT License. [License text](LICENSE)
 
 ## References
 

@@ -78,6 +78,16 @@ struct CoreTests {
             from: Data(#"{"WantRunning":true,"ExitNodeID":"","ExitNodeIP":"","ExitNodeAllowLANAccess":false,"PrivateKey":"ignored"}"#.utf8))
         expect(preferences.wantRunning == true && !preferences.hasExitNode,
                "preferences decode without retaining private fields")
+        expect(!preferences.advertisesExitNode, "missing AdvertiseRoutes does not advertise an exit node")
+        let routeCases: [([String], Bool)] = [
+            ([], false), (["10.0.0.0/24"], false),
+            (["0.0.0.0/0", "::/0"], true), (["0.0.0.0/0"], true), (["::/0"], true)
+        ]
+        for (routes, expected) in routeCases {
+            let data = try JSONEncoder().encode(["AdvertiseRoutes": routes])
+            let prefs = try JSONDecoder().decode(DaemonPreferences.self, from: data)
+            expect(prefs.advertisesExitNode == expected, "exit node advertising for routes \(routes) is \(expected)")
+        }
 
         var events: [IpnNotify] = []
         let streamToken = CancellationToken()

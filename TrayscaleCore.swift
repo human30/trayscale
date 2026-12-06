@@ -484,9 +484,14 @@ struct DaemonPreferences: Decodable {
     let exitNodeAllowLANAccess: Bool?
     let exitNodeID: String?
     let exitNodeIP: String?
+    let advertiseRoutes: [String]?
     enum CodingKeys: String, CodingKey {
         case wantRunning = "WantRunning", exitNodeAllowLANAccess = "ExitNodeAllowLANAccess"
         case exitNodeID = "ExitNodeID", exitNodeIP = "ExitNodeIP"
+        case advertiseRoutes = "AdvertiseRoutes"
+    }
+    var advertisesExitNode: Bool {
+        advertiseRoutes?.contains("0.0.0.0/0") == true || advertiseRoutes?.contains("::/0") == true
     }
     var hasExitNode: Bool {
         if let id = exitNodeID, !id.isEmpty { return true }

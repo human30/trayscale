@@ -137,6 +137,8 @@ private final class StatusBarDropView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logger = Logger(subsystem: "local.trayscale.app", category: "application")
     private let defaults = UserDefaults.standard
+    private let legacyBundleIdentifier = "local.tailscaletray.app"
+    private let legacyMigrationDoneKey = "MigratedFromLegacyTailscaleTrayV1"
     private let autoReceiveKey = "TaildropAutoReceiveEnabled"
     private let downloadDirectoryKey = "TaildropDownloadDirectory"
     private var statusItem: NSStatusItem!
@@ -200,12 +202,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func migrateLegacyPreferencesIfNeeded() {
+        guard !defaults.bool(forKey: legacyMigrationDoneKey) else { return }
+        if let legacy = defaults.persistentDomain(forName: legacyBundleIdentifier) {
+            if defaults.object(forKey: autoReceiveKey) == nil,
+               let value = legacy[autoReceiveKey] as? NSNumber,
+               CFGetTypeID(value) == CFBooleanGetTypeID() {
+                defaults.set(value.boolValue, forKey: autoReceiveKey)
+            }
+            if defaults.object(forKey: downloadDirectoryKey) == nil,
+               let path = legacy[downloadDirectoryKey] as? String, path.hasPrefix("/") {
+                defaults.set(path, forKey: downloadDirectoryKey)
+            }
+        }
+        defaults.set(true, forKey: legacyMigrationDoneKey)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if geteuid() == 0 {
             let alert = NSAlert()
             alert.messageText = "Please run as a regular user"
             alert.informativeText = "Do not run Trayscale with sudo or as root. Manage daemon permissions via the tailscaled operator setting instead."
             alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        if let legacy = NSRunningApplication.runningApplications(withBundleIdentifier: legacyBundleIdentifier).first {
+            let alert = NSAlert()
+            alert.messageText = "Legacy TailscaleTray Is Running"
+            alert.informativeText = "Quit TailscaleTray from its menu bar icon, then reopen Trayscale so the two apps do not access the same Taildrop inbox simultaneously."
+            alert.runModal()
+            legacy.activate(options: [.activateIgnoringOtherApps])
             NSApp.terminate(nil)
             return
         }
@@ -223,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        migrateLegacyPreferencesIfNeeded()
         do {
             client = TailscaleClient(configuration: try RuntimeConfiguration.load())
         } catch {
@@ -466,6 +494,10 @@ private extension AppDelegate {
         if daemonReachable && running {
             let exitMenu = NSMenu()
             exitMenu.autoenablesItems = false
+            let issue = item("Experimental: macOS tailscaled Issue #1650…", #selector(openExitNodeIssue), enabled: true)
+            issue.toolTip = "Using an Exit Node as a client is not officially supported on open-source macOS tailscaled (#1650). Clearing the Exit Node may drop the default route (#21395)."
+            exitMenu.addItem(issue)
+            exitMenu.addItem(.separator())
             let exitNodes = peers.filter { $0.exitNodeOption == true }
             let active = peers.first { $0.exitNode == true }
             let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil)
@@ -487,6 +519,13 @@ private extension AppDelegate {
             lan.state = preferences?.exitNodeAllowLANAccess == true ? .on : .off
             lan.toolTip = preferenceError ?? "Changes only LAN access without modifying the selected Exit Node."
             exitMenu.addItem(lan)
+            exitMenu.addItem(.separator())
+            let advertising = preferences?.advertisesExitNode == true
+            let pending = advertising && status?.selfNode?.exitNodeOption == false
+            let advertise = item(pending ? "Advertise as Exit Node · Pending Approval" : "Advertise as Exit Node",
+                                 #selector(toggleAdvertiseExitNode), enabled: controlToken == nil && preferences != nil)
+            advertise.state = advertising ? .on : .off
+            exitMenu.addItem(advertise)
             appendRoot(active.map { "Exit Node: \(cleanLabel($0.displayName))" } ??
                        (preferences?.hasExitNode == true ? "Exit Node: Active" : "Exit Node: None"), submenu: exitMenu, to: menu)
 
@@ -561,7 +600,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -595,6 +634,21 @@ private extension AppDelegate {
         runControl(running ? ["down"] : ["up"],
                    successTitle: running ? "Tailscale Disconnected" : "Tailscale Connection Requested",
                    successMessage: running ? "Disconnected from Tailscale." : "Updating connection status.")
+    }
+
+    @objc func openExitNodeIssue() {
+        if let url = URL(string: "https://github.com/tailscale/tailscale/issues/1650") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func toggleAdvertiseExitNode() {
+        guard let preferences else { return }
+        let next = !preferences.advertisesExitNode
+        runControl(["set", "--advertise-exit-node=\(next)"],
+                   successTitle: "Exit Node Advertising Updated",
+                   successMessage: next ? "Advertising this Mac as an Exit Node. Approve it in the Tailscale admin console."
+                                        : "Stopped advertising this Mac as an Exit Node.")
     }
 
     @objc func selectExitNode(_ sender: NSMenuItem) {

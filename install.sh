@@ -6,6 +6,7 @@ umask 077
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 APP_NAME="Trayscale"
 BUNDLE_ID="local.trayscale.app"
+LEGACY_BUNDLE_ID="local.tailscaletray.app"
 APP_PARENT="$HOME/Applications"
 CLI_OVERRIDE=""
 SOCKET_OVERRIDE=""
@@ -233,6 +234,14 @@ say "Socket: $SOCKET_PATH"
 /bin/mkdir -p "$APP_PARENT"
 APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
 APP_PATH="$APP_PARENT/$APP_NAME.app"
+if [ "$MODE" = "install" ]; then
+    legacy_info="$APP_PARENT/TailscaleTray.app/Contents/Info.plist"
+    legacy_agent="$HOME/Library/LaunchAgents/$LEGACY_BUNDLE_ID.plist"
+    if { [ -f "$legacy_info" ] && [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$legacy_info" 2>/dev/null)" = "$LEGACY_BUNDLE_ID" ]; } ||
+       { [ -f "$legacy_agent" ] && [ "$(/usr/bin/plutil -extract Label raw -o - "$legacy_agent" 2>/dev/null)" = "$LEGACY_BUNDLE_ID" ]; }; then
+        say "Warning: Quit legacy TailscaleTray from its menu bar icon and remove its app and LaunchAgent ($legacy_agent) so both apps do not compete for the same Taildrop inbox." >&2
+    fi
+fi
 [ ! -L "$APP_PATH" ] || fail "Existing app path is a symlink. Specify a real installation directory: $APP_PATH"
 if [ -e "$APP_PATH" ]; then
     existing_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP_PATH/Contents/Info.plist" 2>/dev/null)" || fail "Could not read bundle identifier at existing path: $APP_PATH"
@@ -264,8 +273,8 @@ plist_string CFBundleIdentifier "$BUNDLE_ID"
 plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
-plist_string CFBundleShortVersionString 2.2.0
-plist_string CFBundleVersion 2.2.0
+plist_string CFBundleShortVersionString 2.3.0
+plist_string CFBundleVersion 2.3.0
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
