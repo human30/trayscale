@@ -12,6 +12,24 @@ private enum HelperFailure: Error, LocalizedError {
     }
 }
 
+private enum HelperLog {
+    // Keep diagnostics on one line, including output from route(8). Never pass
+    // LocalAPI response bodies or preferences to this logger.
+    static func singleLine(_ message: String, limit: Int = 640) -> String {
+        let unsafe = CharacterSet.controlCharacters.union(.newlines)
+        var line = ""
+        for scalar in message.unicodeScalars.prefix(limit) {
+            line.unicodeScalars.append(unsafe.contains(scalar) ? " " : scalar)
+        }
+        return line
+    }
+
+    static func write(_ message: String) {
+        let line = "\(Date().ISO8601Format()) \(singleLine(message))\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+}
+
 private struct HelperConfiguration: Codable {
     let version: Int
     let allowedUID: UInt32
@@ -32,6 +50,14 @@ private struct HelperJournal: Codable {
     var ownedRoutes: [RouteSpec] = []
     var pendingAction: RouteAction?
     var wasManaging: Bool = false
+
+    mutating func finishRecoveryIfSettled(deselected: Bool, expired: Bool,
+                                          paths: [PhysicalPath], observed: [ObservedRoute]) {
+        guard wasManaging, ownedRoutes.isEmpty, !enabled || deselected else { return }
+        if expired || paths.allSatisfy({ path in observed.contains { $0.spec == path.defaultRoute(scoped: false) } }) {
+            wasManaging = false
+        }
+    }
 }
 
 private enum SecureFiles {
@@ -178,8 +204,13 @@ private enum IPAddress {
         name.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }
     }
 
+    static func isLinkLocalIPv6(_ normalized: String) -> Bool {
+        guard let first = UInt16(normalized.prefix(while: { $0 != ":" }), radix: 16) else { return false }
+        return (0xfe80...0xfebf).contains(first)
+    }
+
     static func gatewayArgument(_ gateway: String, family: RouteFamily, interface: String) -> String {
-        family == .ipv6 && gateway.lowercased().hasPrefix("fe80:") ? gateway + "%" + interface : gateway
+        family == .ipv6 && isLinkLocalIPv6(gateway) ? gateway + "%" + interface : gateway
     }
 }
 
@@ -217,6 +248,13 @@ private func interfaceAddresses() throws -> [InterfaceAddress] {
 }
 
 private enum PhysicalNetwork {
+    static func hasUsableAddress(on name: String, family: RouteFamily, interfaces: [InterfaceAddress]) -> Bool {
+        interfaces.contains {
+            $0.name == name && $0.family == family && $0.up &&
+                (family == .ipv4 || !IPAddress.isLinkLocalIPv6($0.address))
+        }
+    }
+
     static func paths(interfaces: [InterfaceAddress]) throws -> [PhysicalPath] {
         guard let store = SCDynamicStoreCreate(nil, "local.trayscale.routing.snapshot" as CFString, nil, nil) else {
             throw HelperFailure.invalid("Unable to read current network configuration.")
@@ -227,7 +265,7 @@ private enum PhysicalNetwork {
             guard let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/\(entity)" as CFString) as? [String: Any],
                   let name = global["PrimaryInterface"] as? String,
                   IPAddress.interfaceName(name), !name.hasPrefix("utun"), name != "lo0",
-                  interfaces.contains(where: { $0.name == name && $0.family == family && $0.up }) else { continue }
+                  hasUsableAddress(on: name, family: family, interfaces: interfaces) else { continue }
             var router = global["Router"] as? String
             if router == nil, let service = global["PrimaryService"] as? String,
                service.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }),
@@ -244,6 +282,11 @@ private enum PhysicalNetwork {
 
 private struct HelperDaemonStatus: Decodable {
     struct Node: Decodable { let TailscaleIPs: [String]? }
+    struct PeerStatus: Decodable {
+        let AllowedIPs: [String]?
+        let ExitNode: Bool?
+    }
+    let Peer: [String: PeerStatus]?
     let BackendState: String
     let TUN: Bool?
     let Version: String?
@@ -251,10 +294,14 @@ private struct HelperDaemonStatus: Decodable {
     let TailscaleIPs: [String]?
 
     private enum CodingKeys: String, CodingKey {
-        case BackendState, TUN, Version, TailscaleIPs
+        case BackendState, TUN, Version, TailscaleIPs, Peer
         case selfNode = "Self"
     }
     var addresses: [String] { selfNode?.TailscaleIPs ?? TailscaleIPs ?? [] }
+    var exitNodeAllowsIPv6: Bool {
+        guard let peers = Peer else { return true }
+        return !peers.values.contains { $0.ExitNode == true && $0.AllowedIPs?.contains("::/0") == false }
+    }
 }
 
 private struct DaemonObservation {
@@ -298,7 +345,7 @@ private enum RouteTableParser {
             // We never mutate or take ownership of ordinary LAN, host or subnet routes.
             guard candidate.isDefault || family.splitPrefixes.contains(candidate.prefix) else { continue }
             let gateway: String?
-            if flags.contains("G") {
+            if flags.contains("G") && !fields[1].hasPrefix("link#") {
                 guard let normalized = IPAddress.normalize(fields[1], family: family) else {
                     throw HelperFailure.invalid("Unrecognized gateway in the routing table; refusing route changes.")
                 }
@@ -366,7 +413,7 @@ private final class MacRoutingAdapter {
             guard action.managedOwnership, observed.contains(where: { $0.spec == route && $0.helperMarker }) else { return .notFound }
         } else if observed.contains(where: { $0.spec == route }) { return .alreadyPresent }
 
-        var args = ["-n", "-q", action.kind == .add ? "add" : "delete",
+        var args = ["-n", action.kind == .add ? "add" : "delete",
                     route.family == .ipv4 ? "-inet" : "-inet6", route.prefix]
         if let gateway = route.gateway {
             args.append(IPAddress.gatewayArgument(gateway, family: route.family, interface: route.interface))
@@ -382,7 +429,12 @@ private final class MacRoutingAdapter {
         }
         if action.kind == .add && action.managedOwnership { args.append("-proto2") }
         let result = executor.run(executable: "/sbin/route", arguments: args, timeout: 1.5)
-        guard result.succeeded else { return .failed }
+        guard result.succeeded else {
+            let detail = result.stderr.isEmpty ? result.stdout : result.stderr
+            HelperLog.write("route \(action.kind.rawValue) \(route.family.rawValue) \(route.prefix) on \(route.interface) failed"
+                + " (exit=\(result.exitCode), timeout=\(result.timedOut), cancelled=\(result.cancelled)): \(detail)")
+            return .failed
+        }
         return action.kind == .add ? .added : .deleted
     }
 }
@@ -392,7 +444,7 @@ private final class RouteController {
     private let lock = NSLock()
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
-    private var publicStatus = RouteHelperStatus()
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.3.0")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
@@ -400,6 +452,7 @@ private final class RouteController {
     private var scheduled = false
     private var recoveryUntil: TimeInterval = 0
     private var failureBackoff: TimeInterval = 1
+    private var lastDaemonError: String?
 
     init(adapter: MacRoutingAdapter) throws {
         self.adapter = adapter
@@ -426,8 +479,8 @@ private final class RouteController {
         if action == .enable || action == .disable {
             desiredEnabled = action == .enable
             publicStatus.enabled = desiredEnabled
-            publicStatus.phase = desiredEnabled ? "preparing" : "restoring"
-            publicStatus.message = desiredEnabled ? "Checking the current network before managing routes." : "Restoring ordinary routing."
+            setPhase(desiredEnabled ? "preparing" : "restoring",
+                     message: desiredEnabled ? "Checking the current network before managing routes." : "Restoring ordinary routing.")
             generation &+= 1
         }
         let response = publicStatus
@@ -452,11 +505,18 @@ private final class RouteController {
         lock.lock(); defer { lock.unlock() }; return (desiredEnabled, generation)
     }
 
+    // Call with lock held so concurrent requests and observations log transitions in order.
+    private func setPhase(_ phase: String, message: String) {
+        guard phase != publicStatus.phase || message != publicStatus.message else { return }
+        publicStatus.phase = phase
+        publicStatus.message = message
+        HelperLog.write("Status \(phase): \(message)")
+    }
+
     private func publish(phase: String, message: String, daemon: DaemonObservation?, tunnel: String?, paths: [PhysicalPath], families: [RouteFamily]) {
         lock.lock()
         publicStatus.enabled = desiredEnabled
-        publicStatus.phase = phase
-        publicStatus.message = message
+        setPhase(phase, message: message)
         publicStatus.daemonVersion = daemon?.status.Version
         publicStatus.tunnelInterface = tunnel
         publicStatus.physicalInterface = paths.first(where: { $0.family == .ipv4 })?.interface
@@ -477,6 +537,10 @@ private final class RouteController {
         if !cleanupOnly {
             do { daemon = try adapter.daemon() }
             catch { daemonError = error.localizedDescription }
+            if let daemonError, daemonError != lastDaemonError {
+                HelperLog.write("Daemon observation failed: \(daemonError)")
+            }
+            lastDaemonError = daemonError
         }
         if daemon?.selected == true && daemon?.running == true && state.0 {
             recoveryUntil = ProcessInfo.processInfo.systemUptime + 15
@@ -497,20 +561,28 @@ private final class RouteController {
                     observations: observed.map { RouteObservation(route: $0.spec, helperMarker: $0.helperMarker) })
                 journal.ownedRoutes = recovery.ownedRoutes
                 journal.pendingAction = recovery.pendingAction
-                let shouldRepair = journal.wasManaging && (cleanupOnly || ProcessInfo.processInfo.systemUptime < recoveryUntil)
+                let inRecoveryWindow = ProcessInfo.processInfo.systemUptime < recoveryUntil
+                // Keep watching for a delayed default removal until the in-memory
+                // window expires, even after the durable restart flag is cleared.
+                let shouldRepair = inRecoveryWindow || (cleanupOnly && journal.wasManaging)
                 let input = RoutePolicyInput(enabled: state.0 && !cleanupOnly,
                     daemonRunning: daemon?.running == true, exitNodeSelected: daemon?.selected == true,
                     tailscaleInterface: tunnel, physicalPaths: paths,
                     existingRoutes: observed.map(\.spec), ownedRoutes: journal.ownedRoutes,
-                    repairPhysicalDefault: shouldRepair)
+                    repairPhysicalDefault: shouldRepair, exitNodeAllowsIPv6: daemon?.status.exitNodeAllowsIPv6 ?? true)
                 let plan = RoutePolicy.plan(input: input)
                 journal.ownedRoutes = plan.retainedOwnership
+                if plan.actions.isEmpty {
+                    if cleanupOnly { journal.wasManaging = !journal.ownedRoutes.isEmpty }
+                    else {
+                        journal.finishRecoveryIfSettled(deselected: daemon?.selected == false, expired: !inRecoveryWindow,
+                                                        paths: paths, observed: observed)
+                    }
+                }
                 try SecureFiles.save(journal)
 
                 guard let action = plan.actions.first else {
                     if cleanupOnly {
-                        journal.wasManaging = !journal.ownedRoutes.isEmpty
-                        try SecureFiles.save(journal)
                         return journal.ownedRoutes.isEmpty && plan.phase != .conflict
                     }
                     let ready = plan.phase != .conflict && state.0 && daemon?.running == true && daemon?.selected == false && tunnel != nil && paths.contains { $0.family == .ipv4 }
@@ -720,13 +792,16 @@ private func helperSelfTest() throws {
     Destination        Gateway            Flags        Netif Expire
     default            192.0.2.1          UGScg          en0
     default            192.0.2.1          UGScI2         en0
+    default            link#14            UGScI          ppp0
+    default            link#15            UScI           utun1
     0/1                link#12            USc2           utun8
     128.0/1            link#12            USc2           utun8
     192.0.2/24         link#4             UCS            en0
     """
     let routes = try RouteTableParser.parse(fixture, family: .ipv4)
-    guard routes.count == 4, routes.filter({ $0.helperMarker }).count == 3,
+    guard routes.count == 6, routes.filter({ $0.helperMarker }).count == 3,
           routes.filter({ $0.spec.isSplit }).count == 2,
+          routes.filter({ $0.spec.isDefault && $0.spec.gateway == nil }).map(\.spec.interface) == ["ppp0", "utun1"],
           routes.first?.spec.gateway == "192.0.2.1",
           IPAddress.normalize("fe80::1%en0", family: .ipv6) == "fe80::1" else {
         throw HelperFailure.invalid("Routing table adapter self-test failed.")
@@ -735,11 +810,64 @@ private func helperSelfTest() throws {
     Internet6:
     Destination        Gateway            Flags        Netif Expire
     default            fe80::1%en0        UGcI2          en0
+    default            fe80::%utun1       UGcIg          utun1
+    default            link#14            UGcI           ppp0
     ::/1               link#12            USc2           utun8
     8000::/1           link#12            USc2           utun8
     """
-    guard try RouteTableParser.parse(ipv6, family: .ipv6).count == 3 else {
+    let routes6 = try RouteTableParser.parse(ipv6, family: .ipv6)
+    guard routes6.count == 5,
+          routes6.contains(where: { $0.spec == RouteSpec(family: .ipv6, prefix: "default", gateway: "fe80::", interface: "utun1", scoped: true) }),
+          routes6.contains(where: { $0.spec.interface == "ppp0" && $0.spec.gateway == nil }) else {
         throw HelperFailure.invalid("IPv6 adapter self-test failed.")
+    }
+    var addresses = [
+        InterfaceAddress(name: "en0", family: .ipv6, address: "fe80::1", up: true),
+        InterfaceAddress(name: "en0", family: .ipv6, address: "febf::1", up: true),
+        InterfaceAddress(name: "en0", family: .ipv6, address: "2001:db8::1", up: false),
+        InterfaceAddress(name: "en1", family: .ipv6, address: "2001:db8::2", up: true)
+    ]
+    guard !PhysicalNetwork.hasUsableAddress(on: "en0", family: .ipv6, interfaces: addresses) else {
+        throw HelperFailure.invalid("Link-local IPv6 addresses enabled physical egress.")
+    }
+    addresses.append(InterfaceAddress(name: "en0", family: .ipv6, address: "fd00::1", up: true))
+    guard PhysicalNetwork.hasUsableAddress(on: "en0", family: .ipv6, interfaces: addresses) else {
+        throw HelperFailure.invalid("Usable physical IPv6 address was ignored.")
+    }
+
+    let peerFixtures = [
+        (#"{"BackendState":"Running"}"#, true),
+        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true}}}"#, true),
+        (#"{"BackendState":"Running","Peer":{"a":{"AllowedIPs":["0.0.0.0/0"]}}}"#, true),
+        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":[]}}}"#, false),
+        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":["0.0.0.0/0"]},"b":{"ExitNode":false,"AllowedIPs":["::/0"]}}}"#, false),
+        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":["0.0.0.0/0","::/0"]}}}"#, true)
+    ]
+    for (json, expected) in peerFixtures {
+        guard try JSONDecoder().decode(HelperDaemonStatus.self, from: Data(json.utf8)).exitNodeAllowsIPv6 == expected else {
+            throw HelperFailure.invalid("Exit Node AllowedIPs self-test failed.")
+        }
+    }
+
+    let path = PhysicalPath(family: .ipv4, gateway: "192.0.2.1", interface: "en0")
+    var journal = HelperJournal(enabled: true, wasManaging: true)
+    journal.finishRecoveryIfSettled(deselected: true, expired: false, paths: [path], observed: [])
+    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with a missing default.") }
+    journal.finishRecoveryIfSettled(deselected: true, expired: false, paths: [path], observed: routes)
+    guard !journal.wasManaging else { throw HelperFailure.invalid("Observed defaults did not finish recovery.") }
+    journal.wasManaging = true
+    journal.finishRecoveryIfSettled(deselected: false, expired: true, paths: [path], observed: [])
+    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended without a confirmed clear or disable.") }
+    journal.enabled = false
+    journal.finishRecoveryIfSettled(deselected: false, expired: true, paths: [path], observed: [])
+    guard !journal.wasManaging else { throw HelperFailure.invalid("Disabled recovery did not expire.") }
+
+    guard HelperLog.singleLine("a\r\nb\t\u{1b}\u{2028}x", limit: 7) == "a  b   " else {
+        throw HelperFailure.invalid("Log bounds or single-line sanitization failed.")
+    }
+    let legacy = try JSONEncoder().encode(RouteHelperStatus())
+    guard try JSONDecoder().decode(RouteHelperStatus.self, from: legacy).helperVersion == nil else {
+        throw HelperFailure.invalid("Versionless helper status failed to decode.")
     }
     let request = try JSONDecoder().decode(RouteHelperRequest.self, from: Data("{\"version\":1,\"action\":\"status\"}".utf8))
     guard request.action == .status else { throw HelperFailure.invalid("Protocol self-test failed.") }
@@ -750,7 +878,7 @@ private func helperSelfTest() throws {
     guard try SecureFiles.info(temporary.path).st_mode & 0o777 == 0o755 else {
         throw HelperFailure.invalid("Socket directory is not traversable by the GUI user.")
     }
-    print("PASS: helper protocol, IPv4/IPv6 parser, address normalization and socket directory permissions (no network changes)")
+    print("PASS: helper protocol, route parser, IPv6 egress gating, recovery journal, logging and socket directory permissions")
 }
 
 @main
@@ -790,11 +918,14 @@ private struct TrayscaleRouteHelperMain {
                 print("Exit Node is clear; helper can be stopped for cleanup.")
                 return
             }
+            HelperLog.write(mode == "cleanup" ? "Starting cleanup-only run." : "Starting routing service.")
             let instanceLock = try HelperInstanceLock()
             defer { instanceLock.release() }
             let controller = try RouteController(adapter: adapter)
             if mode == "cleanup" {
-                guard controller.cleanupSynchronously() else { throw HelperFailure.invalid("Some routes could not be reconciled. The journal has been preserved.") }
+                let clean = controller.cleanupSynchronously()
+                HelperLog.write("Cleanup-only run finished (clean=\(clean)).")
+                guard clean else { throw HelperFailure.invalid("Some routes could not be reconciled. The journal has been preserved.") }
                 print("Owned routes cleaned up; route journal retained.")
                 return
             }
@@ -826,6 +957,7 @@ private struct TrayscaleRouteHelperMain {
                     server.stop(); observer.stop(); watcher.stop(); timer.cancel()
                     controller.shutdown { clean in
                         adapter.executor.cancelAllAndWait(timeout: 1)
+                        HelperLog.write("Routing service stopped (clean=\(clean)).")
                         exit(clean ? 0 : 1)
                     }
                 }
@@ -834,7 +966,7 @@ private struct TrayscaleRouteHelperMain {
             controller.schedule()
             withExtendedLifetime((server, observer, watcher, timer, signals)) { dispatchMain() }
         } catch {
-            FileHandle.standardError.write(Data(("Trayscale routing helper: " + error.localizedDescription + "\n").utf8))
+            HelperLog.write("Trayscale routing helper: " + error.localizedDescription)
             exit(1)
         }
     }

@@ -136,6 +136,7 @@ struct RoutePolicyInput {
     let enabled: Bool
     let daemonRunning: Bool
     let exitNodeSelected: Bool
+    let exitNodeAllowsIPv6: Bool
     let tailscaleInterface: String?
     // CURRENT validated SystemConfiguration paths only. Cached paths must not
     // be passed here after a network transition or when no network is present.
@@ -149,10 +150,12 @@ struct RoutePolicyInput {
     init(enabled: Bool, daemonRunning: Bool, exitNodeSelected: Bool,
          tailscaleInterface: String?, physicalPaths: [PhysicalPath],
          existingRoutes: [RouteSpec], ownedRoutes: [RouteSpec],
-         previousPhysicalPaths: [PhysicalPath] = [], repairPhysicalDefault: Bool = false) {
+         previousPhysicalPaths: [PhysicalPath] = [], repairPhysicalDefault: Bool = false,
+         exitNodeAllowsIPv6: Bool = true) {
         self.enabled = enabled
         self.daemonRunning = daemonRunning
         self.exitNodeSelected = exitNodeSelected
+        self.exitNodeAllowsIPv6 = exitNodeAllowsIPv6
         self.tailscaleInterface = tailscaleInterface
         self.physicalPaths = physicalPaths
         self.existingRoutes = existingRoutes
@@ -217,15 +220,18 @@ enum RoutePolicy {
         }
 
         let orderedPaths = RouteFamily.allCases.compactMap { paths[$0] }
-        let scopedDefaults = canPrepare ? orderedPaths.map { $0.defaultRoute(scoped: true) } : []
+        let exitPaths = orderedPaths.filter { $0.family == .ipv4 || input.exitNodeAllowsIPv6 }
+        let scopedDefaults = canPrepare ? exitPaths.map { $0.defaultRoute(scoped: true) } : []
         let splits: [RouteSpec]
         if canPrepare, let tunnel = tun {
-            splits = orderedPaths.flatMap { path in
+            splits = exitPaths.flatMap { path in
                 path.family.splitPrefixes.map {
                     RouteSpec(family: path.family, prefix: $0, gateway: nil, interface: tunnel, scoped: false)
                 }
             }
-            if paths[.ipv6] == nil {
+            if !input.exitNodeAllowsIPv6 {
+                issues.append("IPv4 only: the selected Exit Node does not advertise ::/0.")
+            } else if paths[.ipv6] == nil {
                 issues.append("IPv4 only: no current trusted physical IPv6 gateway is available.")
             }
         } else { splits = [] }
@@ -242,11 +248,11 @@ enum RoutePolicy {
         }
 
         let conflictTargets = unique(desired + repairs).filter { !foreignConflicts($0).isEmpty }
-        for target in conflictTargets {
-            issues.append("Existing unowned route conflicts with \(target.family.rawValue) \(target.prefix)"
+        issues = conflictTargets.map { target in
+            "Existing unowned route conflicts with \(target.family.rawValue) \(target.prefix)"
                 + (target.scoped ? " scoped to \(target.interface)." : ".")
-                + " It will not be replaced.")
-        }
+                + " It will not be replaced."
+        } + issues
         let hasConflict = !conflictTargets.isEmpty
 
         // The physical defaults must be observed, not just successfully planned,
@@ -261,22 +267,20 @@ enum RoutePolicy {
         let suspended = !canPrepare || !prerequisitesReady || hasConflict
         let splitDeletes = retained.filter { $0.isSplit && (suspended || retireSet.contains($0)) }
         let otherDeletes = retire.filter { !$0.isSplit }
-        var actions = unique(splitDeletes).map {
+        // Restore an empty ordinary default slot while the more-specific halves
+        // still carry traffic. A foreign default occupies the slot and stays put.
+        var actions = repairs.filter { occupants($0).isEmpty }.map {
+            RouteAction(kind: .add, route: $0,
+                        reason: "Repair a missing physical default from the current SystemConfiguration path.",
+                        managedOwnership: false)
+        }
+        actions += unique(splitDeletes).map {
             RouteAction(kind: .delete, route: $0,
                         reason: suspended ? "Suspend owned split routing until the current physical path is ready."
                             : "Remove an owned route for the previous tunnel.")
         }
         actions += unique(otherDeletes).map {
             RouteAction(kind: .delete, route: $0, reason: "Remove an owned route for the previous physical path.")
-        }
-
-        // Repairs are allowed only from a current trusted path and only when the
-        // unscoped default slot is empty. A conflicting normal default belongs
-        // to the OS/another tool; do not delete it to make our preferred path win.
-        for repair in repairs where occupants(repair).isEmpty {
-            actions.append(RouteAction(kind: .add, route: repair,
-                                       reason: "Repair a missing physical default from the current SystemConfiguration path.",
-                                       managedOwnership: false))
         }
 
         if canPrepare && !hasConflict {

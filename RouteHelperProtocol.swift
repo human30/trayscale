@@ -18,6 +18,7 @@ struct RouteHelperStatus: Codable {
     var enabled: Bool = false
     var phase: String = "disabled"
     var message: String = "Managed routing is disabled."
+    var helperVersion: String? = nil
     var daemonVersion: String?
     var tunnelInterface: String?
     var physicalInterface: String?

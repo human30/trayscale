@@ -55,15 +55,15 @@ private enum ManagedRoutingOperations {
             guard response.ok, let status = response.status else {
                 throw RouteHelperClientError.notPrepared(response.error ?? "The routing helper could not prepare this connection.")
             }
+            if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
+                throw RouteHelperClientError.notPrepared(status.message)
+            }
             guard status.enabled else {
                 throw RouteHelperClientError.notPrepared("Enable Managed Exit Routing before selecting an Exit Node.")
             }
             let age = Date().timeIntervalSince1970 - status.updatedAt
             if age >= -1, age <= 5, ["ready", "active", "partial"].contains(status.phase) {
                 return status
-            }
-            if ["error", "disabled", "blocked"].contains(status.phase) {
-                throw RouteHelperClientError.notPrepared(status.message)
             }
             action = .status
             Thread.sleep(forTimeInterval: 0.2)
@@ -254,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var routingSummary: String {
         guard routingError == nil, let snapshot = routingStatus else { return "Helper unavailable" }
+        if snapshot.phase == "conflict", routingSnapshotIsFresh { return "Route conflict — needs attention" }
         guard snapshot.enabled else { return "Disabled" }
         guard routingSnapshotIsFresh else { return "Awaiting current route check" }
         switch snapshot.phase {
@@ -659,6 +660,12 @@ private extension AppDelegate {
         if let snapshot = routingStatus {
             lines.append("Helper message: \(snapshot.message)")
             lines.append("Managed routing enabled: \(snapshot.enabled ? "Yes" : "No")")
+            lines.append("Helper version: \(snapshot.helperVersion ?? "Not reported")")
+            if let helperVersion = snapshot.helperVersion,
+               let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+               helperVersion != appVersion {
+                lines.append("Version mismatch with Trayscale \(appVersion). Rerun install_route_helper.sh after updating the app.")
+            }
             lines.append("Daemon version: \(snapshot.daemonVersion ?? "Not observed")")
             lines.append("Tailscale interface: \(snapshot.tunnelInterface ?? "Not identified")")
             lines.append("Physical interface: \(snapshot.physicalInterface ?? "Not identified")")
@@ -947,7 +954,8 @@ private extension AppDelegate {
         controlToken = token
         routingGeneration += 1
         let currentClient = client!
-        let shouldReconcile = managedRoutingEnabled || routing != .ordinary
+        let shouldReconcile = managedRoutingEnabled || routing == .selectExitNode || routing == .disableAfterClear
+            || (routing == .clearExitNode && routingStatus != nil)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Result { () -> (CommandResult, RouteHelperResponse?, String?) in
                 if routing == .selectExitNode { _ = try ManagedRoutingOperations.prepareSelection(cancellation: token) }

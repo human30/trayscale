@@ -28,6 +28,7 @@ struct RoutePolicyTests {
         var enabled = true
         var running = true
         var selected = true
+        var exitNodeAllowsIPv6 = true
         var tunnel: String? = RoutePolicyTests.tun
         var paths = [RoutePolicyTests.lan]
         var previous: [PhysicalPath] = []
@@ -39,7 +40,7 @@ struct RoutePolicyTests {
             RoutePolicy.plan(input: RoutePolicyInput(enabled: enabled, daemonRunning: running,
                 exitNodeSelected: selected, tailscaleInterface: tunnel, physicalPaths: paths,
                 existingRoutes: routes, ownedRoutes: owned, previousPhysicalPaths: previous,
-                repairPhysicalDefault: repair))
+                repairPhysicalDefault: repair, exitNodeAllowsIPv6: exitNodeAllowsIPv6))
         }
 
         mutating func settle() -> [RouteAction] {
@@ -71,9 +72,11 @@ struct RoutePolicyTests {
     static func main() throws {
         testInitialActivationAndIdempotence()
         testDualStackAndIPv4Only()
+        testIPv4OnlyExitNode()
         testBorrowedRoutes()
         testPartialBorrowing()
         testRepairDeletedDefault()
+        testExitClearTeardownOrder()
         testRepairRequiresExplicitGate()
         testConflictingDefault()
         testConflictingScopedDefault()
@@ -133,6 +136,20 @@ struct RoutePolicyTests {
         expect(dual.routes.contains(lan6.defaultRoute(scoped: false)), "IPv6 cleanup does not delete the OS default")
     }
 
+    static func testIPv4OnlyExitNode() {
+        var state = Harness()
+        state.paths.append(lan6)
+        _ = state.settle()
+        state.exitNodeAllowsIPv6 = false
+        let normal6 = lan6.defaultRoute(scoped: false)
+        state.routes.removeAll { $0 == normal6 }
+        let actions = state.settle()
+        expect(actions.first?.route == normal6 && state.routes.contains(normal6),
+               "switching to an IPv4-only exit preserves physical IPv6 default repair")
+        expect(state.plan().effectiveFamilies == [.ipv4] && !state.owned.contains { $0.family == .ipv6 },
+               "an IPv4-only exit on a dual-stack underlay withdraws all managed IPv6 routes")
+    }
+
     static func testBorrowedRoutes() {
         var state = Harness()
         let borrowed = [lan.defaultRoute(scoped: true)] + halves()
@@ -175,6 +192,35 @@ struct RoutePolicyTests {
         expect(!cleanup.contains { $0.kind == .delete && $0.route == normal },
                "later disable cannot undo a repaired physical default")
         expect(state.routes == [normal] && state.owned.isEmpty, "cleanup leaves the repaired OS default in place")
+    }
+
+    static func testExitClearTeardownOrder() {
+        var cleared = Harness()
+        _ = cleared.settle()
+        cleared.selected = false
+        let normal = lan.defaultRoute(scoped: false)
+        cleared.routes.removeAll { $0 == normal }
+        let deletions = halves() + [lan.defaultRoute(scoped: true)]
+
+        var missing = cleared
+        let actions = missing.settle()
+        expect(actions.map(\.route) == [normal] + deletions && actions.map(\.kind) == [.add, .delete, .delete, .delete],
+               "clearing an exit restores the missing default before deleting either split and the scoped default")
+
+        var conflict = cleared
+        let foreign = PhysicalPath(family: .ipv4, gateway: "198.51.100.1", interface: "en7").defaultRoute(scoped: false)
+        conflict.routes.append(foreign)
+        let cleanup = conflict.settle()
+        expect(cleanup.map(\.route) == deletions && cleanup.allSatisfy { $0.kind == .delete } && conflict.routes == [foreign],
+               "clearing with a foreign default only removes owned routes in teardown order")
+        expect(conflict.plan().phase == .conflict && conflict.plan().issues.first?.contains("conflicts") == true,
+               "a cleared exit reports the conflicting default in its status message")
+
+        var ungated = cleared
+        ungated.repair = false
+        let ordinary = ungated.settle()
+        expect(ordinary.map(\.route) == deletions && ordinary.allSatisfy { $0.kind == .delete } && ungated.routes.isEmpty,
+               "clearing without a repair request removes the splits then the scoped default")
     }
 
     static func testRepairRequiresExplicitGate() {

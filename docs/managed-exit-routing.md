@@ -32,7 +32,7 @@ Run this command from your regular user's shell so `id -u` identifies that user.
 2. Wait for the helper to report that it is ready, then choose the desired peer in **Exit Node**.
 3. Check **Managed Exit Routing** and **Routing Details…** for the separately observed IPv4 and IPv6 route state. A saved peer selection alone does not establish that traffic is using it.
 
-The helper is an independent LaunchDaemon and continues after the menu app quits. Its enabled state persists. After rebuilding the app, run the explicit helper installer again to update the service; a normal app update leaves the installed root service alone. Existing valid config is preserved when the UID and socket match.
+The helper is an independent LaunchDaemon and continues after the menu app quits. Its enabled state persists. After updating the app, rerun `install_route_helper.sh` to update the service. **Routing Details…** shows the installed helper version and flags a mismatch with the app. Older helpers may show **Not reported**. Existing valid config is preserved when the UID and socket match.
 
 ## How routing is arranged
 
@@ -54,13 +54,13 @@ Reconciliation responds to Tailscale IPN events, SystemConfiguration changes, an
 
 One root-owned `state.json` journal records enabled state, routes added by the helper, and an in-flight action. Managed routes carry the `RTF_PROTO2` marker. Cleanup requires the journal, marker, and exact live route tuple to agree. A matching route that already existed is borrowed without being claimed; an externally replaced route or one that lost its marker is no longer treated as owned.
 
-After a crash or uncertain command result, recovery compares the pending action with the next valid routing-table snapshot. An unavailable snapshot is not treated as an empty table. On Exit Node clearing, disable, network change, or shutdown, cleanup targets only proven-owned routes. If a normal physical default is missing, it may be restored from **fresh SystemConfiguration state**, without taking ownership of that ordinary default or replaying a stale gateway. There is no route-table flush or unqualified default-route deletion.
+After a crash or uncertain command result, recovery compares the pending action with the next valid routing-table snapshot. An unavailable snapshot is not treated as an empty table. On Exit Node clearing, disable, network change, or shutdown, cleanup targets only proven-owned routes. During recovery the helper restores a missing unscoped physical default from **fresh SystemConfiguration state** before deleting owned `/1` routes and scoped defaults. It leaves a foreign default in place. Once cleanup settles after a clear or disable, the journal releases its recovery flag when all current defaults are present or the recovery window expires.
 
 ## Behavior and limits
 
 - **Brief outages are accepted.** Exit changes, daemon restarts, `utun` renumbering, sleep/wake, and Wi-Fi/Ethernet changes can interrupt traffic while observations and routes converge.
 - **Recovery is fail-open.** The policy prioritizes returning to an available physical connection. Traffic may leave directly during transitions or failure recovery. This is not a kill switch, and an unresolved cleanup failure can still interrupt connectivity.
-- **IPv6 is conditional.** The app reports when only IPv4 routes are active. It does not block uncovered IPv6 or promise leak prevention.
+- **IPv6 is conditional.** The primary physical IPv6 interface needs a router and an active address outside the link-local range (`fe80::/10`). The router itself may be link-local. When the selected peer reports `AllowedIPs` without `::/0`, the helper withdraws its managed IPv6 routes and reports IPv4-only coverage. If the daemon omits the peer or its allowed prefixes, the helper uses the physical-path check. Uncovered IPv6 can use the ordinary connection.
 - **DNS is not verified.** The helper does not configure DNS, test resolver paths, or prove an external IP change. Route status is a local observation, not an end-to-end privacy assertion.
 - **Existing LAN routes remain.** More-specific LAN, host, and subnet routes retain priority. Managed mode does not implement native LAN blocking; the UI describes this as **Existing LAN Routes Preserved**. Outside managed mode, the LAN toggle only changes the daemon's preference.
 - **The root boundary is narrow.** Config and journal are private root-owned files; local IPC accepts the configured UID or root. Unsafe paths, ambiguous routes, and unknown routing-table formats are rejected. The helper does not guarantee compatibility with every VPN, network topology, or future daemon change.
@@ -84,7 +84,7 @@ The uninstaller checks that a running daemon has no selected Exit Node, stops on
 | Config, journal, and log | `/Library/Application Support/TrayscaleRouting/` |
 | Local control socket | `/var/run/trayscale-routing/control.sock` |
 
-The root-owned journal and log remain after uninstall. No unrelated routes or directories are removed, and the upstream daemon is not restarted. The app's **Routing Details…** and the helper's `helper.log` are the starting points when cleanup or preparation is not confirmed.
+The root-owned journal and log remain after uninstall. No unrelated routes or directories are removed, and the upstream daemon is not restarted. When cleanup or preparation fails, check **Routing Details…** and `/Library/Application Support/TrayscaleRouting/helper.log`. The log records UTC timestamps, service lifecycle and cleanup results, status transitions, and bounded diagnostics from failed route commands. Idle checks with unchanged status are silent.
 
 ## Validation
 
