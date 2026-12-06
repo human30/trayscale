@@ -28,9 +28,16 @@ with open(os.environ['INSTALL_TEST_LOG'], 'a') as output:
     output.write(json.dumps([name, args]) + '\n')
 def fail(): sys.exit(1)
 if name == 'id':
-    print(os.environ.get('MOCK_UID', '501'))
+    if args[:1] == ['-nu']:
+        if args[1] != os.environ.get('MOCK_ALLOWED_UID', '501'): fail()
+        print('test-user')
+    elif len(args) == 2:
+        if args[1] != 'test-user': fail()
+        print(os.environ.get('MOCK_ALLOWED_UID', '501'))
+    else:
+        print(os.environ.get('MOCK_UID', '501'))
 elif name == 'uname':
-    print('Darwin' if args == ['-s'] else 'arm64')
+    print(os.environ.get('MOCK_OS', 'Darwin') if args == ['-s'] else 'arm64')
 elif name == 'sw_vers':
     print('13.6.9')
 elif name == 'xcrun':
@@ -56,10 +63,38 @@ elif name == 'osascript':
         if os.environ.get('MOCK_FAIL_STOP'): fail()
         print(os.environ.get('MOCK_RUNNING', '0'))
 elif name == 'launchctl':
-    if args[0] == 'print' and not os.environ.get('MOCK_AGENT_LOADED'): fail()
+    state_path = os.environ.get('MOCK_LAUNCH_STATE')
+    if state_path:
+        state_file = pathlib.Path(state_path)
+        state = json.loads(state_file.read_text()) if state_file.exists() else {'loaded': False, 'bootstraps': 0}
+        if args[0] == 'print':
+            if not state['loaded']: fail()
+            print('pid = 0')
+        elif args[0] == 'bootout':
+            if os.environ.get('MOCK_FAIL_BOOTOUT'): fail()
+            state['loaded'] = False
+            state_file.write_text(json.dumps(state))
+        elif args[0] == 'bootstrap':
+            state['bootstraps'] += 1
+            if os.environ.get('MOCK_FAIL_BOOTSTRAP') and state['bootstraps'] == 1:
+                state_file.write_text(json.dumps(state))
+                fail()
+            state['loaded'] = True
+            state_file.write_text(json.dumps(state))
+    elif args[0] == 'print' and not os.environ.get('MOCK_AGENT_LOADED'): fail()
 elif name == 'mv':
+    if args[:1] == ['-f']: args = args[1:]
     if os.environ.get('MOCK_FAIL_PUBLISH') and '.trayscale-stage.' in args[0] and args[0].endswith('Trayscale.app'): fail()
     shutil.move(args[0], args[1])
+elif name == 'chown':
+    pass
+elif name == 'stat':
+    path = pathlib.Path(args[-1])
+    st = path.stat()
+    if args[1] == '%u': print(501 if str(path) == os.environ.get('MOCK_UNSAFE_OWNER') else 0)
+    elif args[1] == '%Lp': print(oct(st.st_mode & 0o7777)[2:])
+    elif args[1] == '%l': print(st.st_nlink)
+    else: fail()
 elif name == 'open':
     if os.environ.get('MOCK_FAIL_OPEN'): fail()
 elif name == 'plutil':
@@ -78,6 +113,7 @@ elif name == 'plutil':
             key, kind = args[1:3]
             if kind == '-array': value = []
             elif kind == '-bool': value = args[3] == 'true'
+            elif kind == '-integer': value = int(args[3])
             else: value = args[3]
             if '.' in key:
                 parent, index = key.rsplit('.', 1)
@@ -85,10 +121,14 @@ elif name == 'plutil':
             else: data[key] = value
             path.write_bytes(plistlib.dumps(data))
         elif args[0] == '-extract':
-            value = load()[args[1]]
+            value = load()
+            for part in args[1].split('.'):
+                value = value[int(part)] if isinstance(value, list) else value[part]
             dest = args[args.index('-o') + 1]
             if dest == '-': print(value)
             elif dest != '/dev/null': pathlib.Path(dest).write_text(str(value))
+        elif args[0] == '-convert' and args[1] == 'json':
+            path.write_text(json.dumps(load()))
         else: fail()
     except Exception:
         fail()
@@ -135,8 +175,11 @@ class InstallerTest(unittest.TestCase):
         self.installer = self.project / "install.sh"
         self.installer.write_text(text)
         self.installer.chmod(0o755)
-        for name in ("Trayscale.swift", "TrayscaleCore.swift"):
+        for name in ("Trayscale.swift", "TrayscaleCore.swift", "RoutePolicy.swift", "RouteHelperProtocol.swift", "RouteHelperClient.swift", "TrayscaleRouteHelper.swift"):
             (self.project / name).write_text("// mock compiler fixture\n")
+        (self.project / "script").mkdir()
+        for name in ("install_route_helper.sh", "uninstall_route_helper.sh"):
+            (self.project / "script" / name).write_text((SOURCE_ROOT / "script" / name).read_text())
         self.cli = self.root / "tailscale 'quote' & $(id)"
         self.cli.write_text("#!/bin/sh\nexit 0\n")
         self.cli.chmod(0o755)
@@ -196,6 +239,23 @@ class InstallerTest(unittest.TestCase):
         self.assertIn(str(self.project / "TrayscaleCore.swift"), compile_args)
         self.assertTrue(all(args[0] == "--disable" for args in self.calls("curl")))
         self.assertFalse(self.agent.exists())
+
+    def test_routing_helper_is_bundled_and_signed_without_privileged_installation(self):
+        result = self.invoke("--no-launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = self.app / "Contents/Resources"
+        for name in ("TrayscaleRouteHelper", "install_route_helper.sh", "uninstall_route_helper.sh"):
+            self.assertTrue((resources / name).is_file(), name)
+            self.assertTrue(os.access(resources / name, os.X_OK), name)
+        compiles = [args for args in self.calls("xcrun") if "-o" in args]
+        self.assertEqual(len(compiles), 2)
+        self.assertIn(str(self.project / "RouteHelperClient.swift"), compiles[0])
+        self.assertIn(str(self.project / "RoutePolicy.swift"), compiles[1])
+        self.assertIn(str(self.project / "TrayscaleRouteHelper.swift"), compiles[1])
+        verifications = [args[-1] for args in self.calls("codesign") if "--verify" in args]
+        self.assertEqual(len(verifications), 2)
+        self.assertTrue(verifications[0].endswith("Contents/Resources/TrayscaleRouteHelper"))
+        self.assertEqual(self.calls("launchctl"), [])
 
     def test_warns_only_for_identified_legacy_app_or_agent(self):
         legacy_id = "local.tailscaletray.app"

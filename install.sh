@@ -49,6 +49,8 @@ Requires macOS 13+ and Xcode Command Line Tools / Swift 5.7+.
 Supports only an already running open-source/headless tailscaled daemon.
 The official GUI / App Store Tailscale app is not supported.
 Do not run with sudo. Does not install, restart, or alter permissions on tailscaled.
+The optional routing helper is bundled but is never installed or started here.
+Its separate administrator installer is in Trayscale.app/Contents/Resources.
 Login auto-start is opt-in via --login; default installs preserve existing settings.
 With --build-only, explicit or default paths are recorded even if absent on disk.
 If an existing app in dist/ is running, --build-only aborts without replacing it.
@@ -169,7 +171,7 @@ fi
 TASK_ARCH="$(/usr/bin/uname -m)"
 case "$TASK_ARCH" in arm64|x86_64) ;; *) fail "Unsupported Mac architecture: $TASK_ARCH" ;; esac
 SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)" || fail "macOS SDK not found."
-for source_file in Trayscale.swift TrayscaleCore.swift; do
+for source_file in Trayscale.swift TrayscaleCore.swift RoutePolicy.swift RouteHelperProtocol.swift RouteHelperClient.swift TrayscaleRouteHelper.swift script/install_route_helper.sh script/uninstall_route_helper.sh; do
     [ -f "$ROOT_DIR/$source_file" ] || fail "Missing source file: $source_file"
 done
 WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-check.XXXXXX")"
@@ -257,13 +259,28 @@ fi
 STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
 STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 CONTENTS="$STAGED_APP/Contents"
-/bin/mkdir -p "$CONTENTS/MacOS"
+/bin/mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
 /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
     -sdk "$SDK_PATH" -target "$TASK_ARCH-apple-macosx13.0" \
     -framework Cocoa -framework UserNotifications \
     "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" \
+    "$ROOT_DIR/RouteHelperProtocol.swift" "$ROOT_DIR/RouteHelperClient.swift" \
     -o "$CONTENTS/MacOS/$APP_NAME"
+
+say 'Building optional routing helper (packaged only; no administrator changes)...'
+/usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
+    -sdk "$SDK_PATH" -target "$TASK_ARCH-apple-macosx13.0" \
+    -framework SystemConfiguration \
+    "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
+    "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/TrayscaleRouteHelper.swift" \
+    -o "$CONTENTS/Resources/TrayscaleRouteHelper"
+/bin/cp "$ROOT_DIR/script/install_route_helper.sh" "$CONTENTS/Resources/install_route_helper.sh"
+/bin/cp "$ROOT_DIR/script/uninstall_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
+/bin/chmod 755 "$CONTENTS/Resources" "$CONTENTS/Resources/TrayscaleRouteHelper" \
+    "$CONTENTS/Resources/install_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
+/usr/bin/codesign --force --sign - "$CONTENTS/Resources/TrayscaleRouteHelper"
+/usr/bin/codesign --verify --strict --verbose=1 "$CONTENTS/Resources/TrayscaleRouteHelper"
 
 INFO_PLIST="$CONTENTS/Info.plist"
 /usr/bin/plutil -create xml1 "$INFO_PLIST"
@@ -343,6 +360,7 @@ elif [ "$MODE" = "install" ] && [ "$LOGIN_MODE" = "disable" ] && [ "$HAD_AGENT" 
 fi
 TX_ACTIVE=0
 say "Installed: $APP_PATH"
+say "Optional routing helper setup: $APP_PATH/Contents/Resources/install_route_helper.sh (requires explicit administrator invocation)."
 [ -z "$BACKUP_DIR" ] || say "Backup saved: $BACKUP_DIR"
 if [ "$WRITE_AGENT" -eq 1 ]; then
     say 'Login auto-start enabled. It will apply on next macOS login.'

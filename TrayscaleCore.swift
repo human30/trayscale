@@ -227,6 +227,9 @@ private final class PipeCollector {
 
 final class ProcessExecutor {
     static let shared = ProcessExecutor()
+    private let environment: [String: String]?
+
+    init(environment: [String: String]? = nil) { self.environment = environment }
     private final class ActiveCommand {
         let cancellation = CancellationToken()
         let process = Process()
@@ -303,6 +306,7 @@ final class ProcessExecutor {
 
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         process.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -736,6 +740,8 @@ final class BusStreamDecoder {
 
 final class TailscaleBusWatcher {
     private let client: TailscaleClient
+    private let executor: ProcessExecutor
+    private let beforeConnection: (() throws -> Void)?
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "local.trayscale.bus", qos: .utility)
     private let retry = DispatchSemaphore(value: 0)
@@ -746,7 +752,12 @@ final class TailscaleBusWatcher {
     private var eventCallback: ((IpnNotify) -> Void)?
     private var errorCallback: ((String) -> Void)?
 
-    init(client: TailscaleClient) { self.client = client }
+    init(client: TailscaleClient, executor: ProcessExecutor = .shared,
+         beforeConnection: (() throws -> Void)? = nil) {
+        self.client = client
+        self.executor = executor
+        self.beforeConnection = beforeConnection
+    }
 
     var onEvent: ((IpnNotify) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return eventCallback }
@@ -811,6 +822,14 @@ final class TailscaleBusWatcher {
             token = currentToken
             lock.unlock()
 
+            do { try beforeConnection?() }
+            catch {
+                callbacks(for: currentGeneration)?.1?(error.localizedDescription)
+                _ = retry.wait(timeout: .now() + backoff)
+                backoff = min(backoff * 2, 15)
+                continue
+            }
+
             let decoder = BusStreamDecoder(cancellation: currentToken) { [weak self] event in
                 self?.callbacks(for: currentGeneration)?.0?(event)
             }
@@ -822,7 +841,7 @@ final class TailscaleBusWatcher {
                 "--include", "--no-buffer",
                 "http://local-tailscaled.sock/localapi/v0/watch-ipn-bus?mask=22"
             ]
-            let result = ProcessExecutor.shared.run(executable: "/usr/bin/curl", arguments: arguments,
+            let result = executor.run(executable: "/usr/bin/curl", arguments: arguments,
                                                      timeout: nil, cancellation: currentToken,
                                                      stdoutChunk: { decoder.consume($0) })
             handshake.cancel()

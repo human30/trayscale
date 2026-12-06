@@ -1,0 +1,115 @@
+# Managed Exit Routing
+
+Managed Exit Routing is an **unreleased, opt-in extension** on `codex/managed-exit-routing` for using another device as an Exit Node with open-source macOS `tailscaled`. Tailscale's [macOS comparison](https://tailscale.com/docs/concepts/macos-variants) documents that this client role is unsupported by the headless variant. Trayscale's separate helper supplies macOS route management for this use case; it does not turn that into an officially supported Tailscale configuration.
+
+The upstream `tailscaled` binary remains stock. This feature does not patch, pin, replace, or restart it. Advertising this Mac as an Exit Node remains a separate daemon setting introduced in Trayscale 2.3.0.
+
+## Install and enable
+
+Use an already working, logged-in headless daemon and the regular user's operator access for changing Tailscale preferences. The routing helper additionally requires a root-owned daemon socket with trusted parent directories; `/var/run/tailscaled.socket` is the usual path. The released Homebrew formula does not yet bundle this helper.
+
+Build the branch as your regular user:
+
+```bash
+git clone --branch codex/managed-exit-routing https://github.com/human30/trayscale.git
+cd trayscale
+bash install.sh --socket /var/run/tailscaled.socket
+```
+
+The ordinary installer builds and ad-hoc signs both binaries, installs the menu app, and bundles the helper scripts. It performs no privileged service installation. For an existing clone, switch to the branch before building. Use `--tailscale /absolute/path/to/tailscale` if the standard Homebrew CLI paths do not apply.
+
+Review and run the separate helper installer in Terminal:
+
+```bash
+sudo /bin/bash "$HOME/Applications/Trayscale.app/Contents/Resources/install_route_helper.sh" \
+  --uid "$(id -u)" \
+  --socket /var/run/tailscaled.socket
+```
+
+Run this command from your regular user's shell so `id -u` identifies that user. Adjust the app path if you installed elsewhere. **Routing Helper Setup…** can copy a command with the app's configured socket and your UID; the app does not execute sudo itself. Ad-hoc signature verification checks the bundle's integrity, not a publisher identity.
+
+1. Open **Managed Exit Routing → Enable Managed Exit Routing**.
+2. Wait for the helper to report that it is ready, then choose the desired peer in **Exit Node**.
+3. Check **Managed Exit Routing** and **Routing Details…** for the separately observed IPv4 and IPv6 route state. A saved peer selection alone does not establish that traffic is using it.
+
+The helper is an independent LaunchDaemon and continues after the menu app quits. Its enabled state persists. After rebuilding the app, run the explicit helper installer again to update the service; a normal app update leaves the installed root service alone. Existing valid config is preserved when the UID and socket match.
+
+## How routing is arranged
+
+The menu app sends only bounded `status`, `enable`, `disable`, and `reconcile` requests. The root helper checks the connecting UID and independently reads daemon status/preferences, network interfaces, SystemConfiguration, and the kernel routing table. Requests cannot supply commands, executable paths, gateways, or route prefixes. The helper never executes the Homebrew CLI as root.
+
+The helper finds the current Tailscale `utun` by matching the daemon's own Tailscale IP addresses against active interfaces. It obtains each family's physical interface and router from the current SystemConfiguration global or primary-service state. It does not assume `utun0`, `en0`, or a gateway remembered from a previous network.
+
+| Route class | Purpose |
+|---|---|
+| Interface-scoped physical IPv4 default | Keep an underlay route available for daemon transport sockets bound to the physical interface |
+| `0.0.0.0/1` and `128.0.0.0/1` through the current Tailscale `utun` | Direct ordinary IPv4 traffic toward the selected Exit Node while allowing more-specific routes to retain priority |
+| Physical IPv6 scoped default, then `::/1` and `8000::/1` through that `utun` | Apply the corresponding IPv6 arrangement only when a current usable physical IPv6 path is available |
+
+This design uses upstream [Darwin interface binding](https://github.com/tailscale/tailscale/blob/v1.106.3/net/netns/netns_darwin.go) and Apple's [interface-scoped routes](https://github.com/apple-oss-distributions/network_cmds/blob/main/route.tproj/route.8). It does not maintain exception lists of control-server, DERP, STUN, or peer endpoint IP addresses. The current implementation requires a usable physical IPv4 path; IPv6-only underlays are not enabled by this policy.
+
+Reconciliation responds to Tailscale IPN events, SystemConfiguration changes, and kernel routing notifications. A 15-second fallback check covers missed events and daemon reconnection. Each change is followed by a fresh observation before the next planned route is applied. Existing conflicting routes produce a status error instead of being replaced.
+
+### Ownership and recovery
+
+One root-owned `state.json` journal records enabled state, routes added by the helper, and an in-flight action. Managed routes carry the `RTF_PROTO2` marker. Cleanup requires the journal, marker, and exact live route tuple to agree. A matching route that already existed is borrowed without being claimed; an externally replaced route or one that lost its marker is no longer treated as owned.
+
+After a crash or uncertain command result, recovery compares the pending action with the next valid routing-table snapshot. An unavailable snapshot is not treated as an empty table. On Exit Node clearing, disable, network change, or shutdown, cleanup targets only proven-owned routes. If a normal physical default is missing, it may be restored from **fresh SystemConfiguration state**, without taking ownership of that ordinary default or replaying a stale gateway. There is no route-table flush or unqualified default-route deletion.
+
+## Behavior and limits
+
+- **Brief outages are accepted.** Exit changes, daemon restarts, `utun` renumbering, sleep/wake, and Wi-Fi/Ethernet changes can interrupt traffic while observations and routes converge.
+- **Recovery is fail-open.** The policy prioritizes returning to an available physical connection. Traffic may leave directly during transitions or failure recovery. This is not a kill switch, and an unresolved cleanup failure can still interrupt connectivity.
+- **IPv6 is conditional.** The app reports when only IPv4 routes are active. It does not block uncovered IPv6 or promise leak prevention.
+- **DNS is not verified.** The helper does not configure DNS, test resolver paths, or prove an external IP change. Route status is a local observation, not an end-to-end privacy assertion.
+- **Existing LAN routes remain.** More-specific LAN, host, and subnet routes retain priority. Managed mode does not implement native LAN blocking; the UI describes this as **Existing LAN Routes Preserved**. Outside managed mode, the LAN toggle only changes the daemon's preference.
+- **The root boundary is narrow.** Config and journal are private root-owned files; local IPC accepts the configured UID or root. Unsafe paths, ambiguous routes, and unknown routing-table formats are rejected. The helper does not guarantee compatibility with every VPN, network topology, or future daemon change.
+
+## Disable or uninstall
+
+To stop managed routing, use **Disable Managed Exit Routing**. If an Exit Node is selected, the app requests that it be cleared before asking the helper to disable; check the resulting route status.
+
+Before uninstalling, choose **Exit Node → None**, wait for route recovery, then run:
+
+```bash
+sudo /bin/bash "$HOME/Applications/Trayscale.app/Contents/Resources/uninstall_route_helper.sh"
+```
+
+The uninstaller checks that a running daemon has no selected Exit Node, stops only the routing helper, waits for its graceful shutdown, and runs the final owned-route cleanup. It removes the helper binary, LaunchDaemon plist, and config only after cleanup succeeds. On failure it preserves the executable and recovery files for another attempt.
+
+| Installed item | Path |
+|---|---|
+| Helper executable | `/Library/PrivilegedHelperTools/local.trayscale.routing` |
+| LaunchDaemon | `/Library/LaunchDaemons/local.trayscale.routing.plist` |
+| Config, journal, and log | `/Library/Application Support/TrayscaleRouting/` |
+| Local control socket | `/var/run/trayscale-routing/control.sock` |
+
+The root-owned journal and log remain after uninstall. No unrelated routes or directories are removed, and the upstream daemon is not restarted. The app's **Routing Details…** and the helper's `helper.log` are the starting points when cleanup or preparation is not confirmed.
+
+## Validation
+
+`bash script/test.sh` exercises core behavior, pure route policy and crash-recovery scenarios, mocked installers, and a macOS helper self-test. CI additionally builds and verifies signed app/helper bundles and the checksum manifest. These checks do not install the root service, contact a live daemon, or change real routes. Consult [VALIDATION.md](../VALIDATION.md) for recorded execution results.
+
+Real-network acceptance remains separate. Record macOS and Tailscale versions, interface names, helper status, and before/after routing tables (`netstat -rn -f inet` and `netstat -rn -f inet6`) for these cases:
+
+| Scenario | What to verify on a real Mac |
+|---|---|
+| Enable, select, switch, clear, and disable | The observed routes follow the selected mode; ordinary connectivity returns after clearing |
+| IPv4 and dual-stack connections | External IPv4/IPv6 egress matches the intended Exit Node; uncovered IPv6 is reported accurately |
+| LAN access and DNS | Required LAN services remain reachable; independently check the resolver path and its suitability |
+| Daemon restart and `utun` renumbering | New interface detection replaces only old owned routes |
+| Sleep/wake and Wi-Fi/Ethernet switching | Current physical gateways are used, with no stale-gateway restoration |
+| Helper termination and restart | Journal recovery handles uncertain operations without claiming another program's routes |
+| Existing VPN or conflicting routes | Conflicts are reported and foreign routes remain intact |
+| Uninstall after clearing the Exit Node | Owned managed routes are removed, normal connectivity remains, and recovery files are retained |
+
+A passing build or route fixture does not establish these real-network results. Recheck relevant cases after upstream Tailscale or macOS changes.
+
+## References
+
+- [Tailscale macOS variants and client limitations](https://tailscale.com/docs/concepts/macos-variants)
+- [Tailscale Exit Nodes guide](https://tailscale.com/docs/features/exit-nodes)
+- [Upstream Darwin transport interface binding, v1.106.3](https://github.com/tailscale/tailscale/blob/v1.106.3/net/netns/netns_darwin.go)
+- [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) and [default-route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- [Apple SystemConfiguration dynamic store](https://developer.apple.com/documentation/systemconfiguration/scdynamicstore-gb2)
+- [Apple route(8): interface scope and protocol flags](https://github.com/apple-oss-distributions/network_cmds/blob/main/route.tproj/route.8)

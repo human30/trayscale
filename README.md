@@ -2,14 +2,19 @@
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, and send or automatically receive Taildrop files.
 
+**Unreleased on this branch:** optional **Managed Exit Routing** adds a separate routing helper for using another device as an Exit Node with the stock macOS daemon. It requires an explicit administrator installation and is disabled until you enable it. [Setup, design, and validation](docs/managed-exit-routing.md)
+
 ## Scope & Requirements
 
 - **Requirements**: macOS 13+ with Xcode Command Line Tools or Xcode (Swift 5.7+).
 - **Open-source / headless `tailscaled` only**: Connects to an already running `tailscaled` Unix socket. Not intended for the official App Store or Standalone GUI Tailscale app.
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
+- **Optional routing service**: Source builds bundle a separate helper; the ordinary installer does not install or start it. Once separately installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
 ## Install with Homebrew (Recommended)
+
+The released Homebrew formula does not yet bundle the unreleased Managed Exit Routing helper. Use the [branch source instructions](docs/managed-exit-routing.md#install-and-enable) to try that feature; the commands below install the released menu bar app.
 
 Make sure the open-source `tailscale` formula and daemon are installed and running, and grant your user operator permissions if you want Taildrop receive / settings controls without `sudo`:
 
@@ -44,6 +49,8 @@ bash install.sh
 Do **not** run with `sudo`.
 
 By default, `install.sh` compiles the Swift source locally, ad-hoc signs and verifies the app bundle, installs it to `~/Applications/Trayscale.app`, and launches it in the menu bar.
+
+On this branch it also builds and signs the optional helper and places its administrator install/uninstall scripts in the app's `Contents/Resources`. Building or updating the app does not install or update the root service. Follow [Managed Exit Routing setup](docs/managed-exit-routing.md#install-and-enable) for that separate step.
 
 If Command Line Tools are not installed yet:
 
@@ -104,7 +111,8 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 - Use **Connect Tailscale** or **Disconnect Tailscale** to run `tailscale up` or `tailscale down`.
 - **Advertise as Exit Node** lets other devices route traffic through this Mac. Open-source macOS `tailscaled` supports advertising. Enable the toggle, then approve the Mac as an Exit Node in the Tailscale admin console unless your tailnet policy approves it automatically. The menu shows **Pending Approval** while the daemon advertises a default route and reports that the Mac is not yet an Exit Node option. [Tailscale Exit Node guide](https://tailscale.com/docs/features/exit-nodes)
-- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. Select a peer to request it, or **None** to clear it. Clearing an Exit Node may drop the Mac's default route and interrupt internet access. **Allow Local LAN Access** changes LAN access independently of the selected peer. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. On this branch, first install and enable **Managed Exit Routing**, then select a peer. The app requires a prepared helper before changing that selection. **None** clears the selection and requests route recovery. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- **Managed Exit Routing** reports observed IPv4 and IPv6 routes separately. It preserves existing LAN and other more-specific routes; native LAN blocking is not provided. Brief interruptions and fallback to the physical connection are possible, and there is no kill switch or DNS-path verification. **Allow Local LAN Access** remains a daemon preference outside managed mode. [Routing behavior and limits](docs/managed-exit-routing.md#behavior-and-limits)
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 
 ## Troubleshooting
@@ -118,6 +126,9 @@ Open **Installation Info…** (or **Check Connection & Permissions…** when an 
 | Settings changes rejected | Check operator permissions and daemon policy (do not run this app with `sudo`) |
 | Saving to Downloads fails | Check macOS folder permissions, directory existence, write access, and disk space |
 | Peer unavailable | Check Taildrop enablement, device ownership, and PeerAPI support |
+| Routing helper unavailable | Open **Managed Exit Routing → Routing Helper Setup…** and complete the separate administrator installation |
+| Exit Node selected but routes not active | Read **Routing Details…**; selection is a daemon preference, while the helper separately verifies current routes |
+| Routing helper rejects the daemon socket | The helper needs a root-owned socket with trusted parent directories, such as the normal `/var/run/tailscaled.socket`; a user-writable Homebrew directory is not a trust root |
 
 ## Source Layout & Testing
 
@@ -125,11 +136,17 @@ Open **Installation Info…** (or **Check Connection & Permissions…** when an 
 |---|---|
 | `Trayscale.swift` | AppKit menu bar UI, drag-and-drop, preferences, notifications, transfer state |
 | `TrayscaleCore.swift` | Models, Unix-socket LocalAPI client, NDJSON bus stream decoder, bounded subprocess executor |
-| `install.sh` | Environment check, Swift compile, `.app` bundle creation, ad-hoc codesign, transactional install/backup |
+| `RouteHelperClient.swift`, `RouteHelperProtocol.swift` | Bounded local helper protocol, peer checks, and menu-app requests |
+| `RoutePolicy.swift` | Pure route planning, ownership rules, and crash-recovery policy |
+| `TrayscaleRouteHelper.swift` | Privileged OS adapter, current-network observation, route reconciliation, and root-owned journal |
+| `install.sh` | App/helper compilation, bundle creation and signing, transactional user-app install/backup |
+| `script/install_route_helper.sh`, `script/uninstall_route_helper.sh` | Explicit administrator installation and safe removal of the separate routing service |
 | `script/build_and_run.sh` | Local dev build/run wrapper delegating to `install.sh --local` |
-| `script/test.sh` | Shell syntax, mocked installer flow tests, and Swift core unit tests |
+| `script/test.sh` | Shell syntax, mocked installers, Swift core/policy tests, and macOS helper self-test |
 | `tests/CoreTests.swift` | JSON, stream framing, pipe draining, timeout, cancellation, and shutdown tests |
 | `tests/install_test.py` | Mocked installer transaction, rollback, and option tests |
+| `tests/RoutePolicyTests.swift` | Route conflicts, network transitions, ownership, injected outcomes, and journal recovery |
+| `tests/route_helper_install_test.py` | Mocked privileged install/uninstall, config and path checks, rollback, and cleanup failures |
 
 Run the test suite (does not contact a live `tailscaled` daemon):
 
@@ -149,7 +166,9 @@ Stream app logs (operation titles only; never logs paths, URLs, or CLI output):
 bash script/build_and_run.sh --logs
 ```
 
-GitHub Actions runs the test suite, compiles the full app, and verifies `SHA256SUMS` on macOS 15 for pushes to `main` and for pull requests. [CI workflow](.github/workflows/ci.yml)
+GitHub Actions runs the tests, compiles and verifies the signed app/helper bundles, and checks `SHA256SUMS` on macOS 15 for pushes to `main` and `codex/**`, pull requests, and manual runs. It does not install the privileged service or modify system routes. [CI workflow](.github/workflows/ci.yml)
+
+Passing those checks establishes build and fixture-test coverage. Actual traffic through an Exit Node, IPv6 coverage, DNS, sleep/wake, and Wi-Fi changes require the separate [real-network validation checklist](docs/managed-exit-routing.md#validation).
 
 ## License
 
@@ -162,3 +181,4 @@ Trayscale is available under the MIT License. [License text](LICENSE)
 - [Taildrop CLI (`tailscale file`)](https://github.com/tailscale/tailscale/blob/v1.106.3/cmd/tailscale/cli/file.go)
 - [Tailscale IPN bus constants](https://pkg.go.dev/tailscale.com@v1.106.3/ipn)
 - [Tailscale `up` preference preservation](https://github.com/tailscale/tailscale/blob/v1.106.3/cmd/tailscale/cli/up.go)
+- [Managed Exit Routing design and primary-source references](docs/managed-exit-routing.md#references)

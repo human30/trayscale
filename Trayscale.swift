@@ -4,7 +4,8 @@ import OSLog
 import UserNotifications
 
 // This app intentionally targets the open-source tailscaled Unix socket.
-// All state mutations and file copies stay in the official Tailscale CLI.
+// Tailscale preferences and file copies stay in the official Tailscale CLI.
+// Optional OS route changes belong to the independent, privileged route helper.
 
 private struct TransferTarget {
     let name: String
@@ -35,6 +36,55 @@ private struct ReceiveOutcome {
     let empty: Bool
     let result: CommandResult?
     let summary: ReceiveSummary?
+}
+
+private enum RoutingControlMode: Equatable {
+    case ordinary, selectExitNode, clearExitNode, disableAfterClear
+}
+
+private enum ManagedRoutingOperations {
+    // The helper owns opt-in state. A successful IPC reply alone is only an
+    // acknowledgement; require a fresh prepared snapshot before changing peers.
+    static func prepareSelection(cancellation: CancellationToken) throws -> RouteHelperStatus {
+        let helper = RouteHelperClient()
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        var action = RouteHelperAction.reconcile
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if cancellation.isCancelled { throw TailscaleClientError.cancelled }
+            let response = try helper.request(action, timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            guard response.ok, let status = response.status else {
+                throw RouteHelperClientError.notPrepared(response.error ?? "The routing helper could not prepare this connection.")
+            }
+            guard status.enabled else {
+                throw RouteHelperClientError.notPrepared("Enable Managed Exit Routing before selecting an Exit Node.")
+            }
+            let age = Date().timeIntervalSince1970 - status.updatedAt
+            if age >= -1, age <= 5, ["ready", "active", "partial"].contains(status.phase) {
+                return status
+            }
+            if ["error", "disabled", "blocked"].contains(status.phase) {
+                throw RouteHelperClientError.notPrepared(status.message)
+            }
+            action = .status
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        throw RouteHelperClientError.notPrepared("Managed routing is not ready yet. Check its status and try again after it identifies the physical connection and Tailscale interface.")
+    }
+
+    static func disableAfterClearing(cancellation: CancellationToken) throws -> RouteHelperResponse {
+        let helper = RouteHelperClient()
+        _ = try helper.request(.reconcile)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var lastResponse: RouteHelperResponse?
+        repeat {
+            if cancellation.isCancelled { throw TailscaleClientError.cancelled }
+            let response = try helper.request(.disable, timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            lastResponse = response
+            if response.ok { return response }
+            Thread.sleep(forTimeInterval: 0.3)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return lastResponse ?? RouteHelperResponse(ok: false, error: "The helper has not finished clearing the previous Exit Node. Try disabling managed routing again.")
+    }
 }
 
 private final class NativeNotifier: NSObject, UNUserNotificationCenterDelegate {
@@ -141,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let legacyMigrationDoneKey = "MigratedFromLegacyTailscaleTrayV1"
     private let autoReceiveKey = "TaildropAutoReceiveEnabled"
     private let downloadDirectoryKey = "TaildropDownloadDirectory"
+    private let routingEnabledCacheKey = "ManagedRoutingLastKnownEnabled"
     private var statusItem: NSStatusItem!
     private let mainMenu = NSMenu()
     private var openMenu: NSMenu?
@@ -155,6 +206,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var refreshing = false
     private var refreshAgain = false
     private var refreshTimer: Timer?
+    private var routingTimer: Timer?
+    private var routingStatus: RouteHelperStatus?
+    private var routingError: String?
+    private var routingPollInFlight = false
+    private var routingCommandInFlight = false
+    private var routingGeneration = 0
+    private var lastRoutingPoll: Date?
     private var refreshWork: DispatchWorkItem?
     private var watchError: String?
     private var preferenceError: String?
@@ -179,6 +237,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var autoReceiveEnabled: Bool {
         get { defaults.object(forKey: autoReceiveKey) == nil || defaults.bool(forKey: autoReceiveKey) }
         set { defaults.set(newValue, forKey: autoReceiveKey) }
+    }
+
+    private var managedRoutingEnabled: Bool {
+        routingStatus?.enabled ?? defaults.bool(forKey: routingEnabledCacheKey)
+    }
+
+    private var routingSnapshotIsFresh: Bool {
+        guard routingError == nil, let snapshot = routingStatus else { return false }
+        let age = Date().timeIntervalSince1970 - snapshot.updatedAt
+        // Idle observations are refreshed by the helper's 15-second fallback.
+        // This display grace period does not relax the five-second preflight
+        // required immediately before selecting another Exit Node.
+        return age >= -1 && age <= 25
+    }
+
+    private var routingSummary: String {
+        guard routingError == nil, let snapshot = routingStatus else { return "Helper unavailable" }
+        guard snapshot.enabled else { return "Disabled" }
+        guard routingSnapshotIsFresh else { return "Awaiting current route check" }
+        switch snapshot.phase {
+        case "ready": return "Ready for Exit Node selection"
+        case "active": return "IPv4 and IPv6 routes installed"
+        case "partial": return "IPv4 routes installed · IPv6 not covered"
+        case "preparing": return "Preparing routes…"
+        case "restoring": return "Restoring routes…"
+        case "waiting": return "Waiting for network or Tailscale"
+        case "error", "blocked": return "Needs attention"
+        default: return snapshot.phase.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
 
     private var downloadDirectory: URL {
@@ -284,10 +371,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifier?.requestPermission()
         startBusWatcher()
         refreshStatus()
+        refreshRoutingHelper(force: true)
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             DispatchQueue.main.async { self?.refreshStatus() }
         }
         if let timer = refreshTimer { RunLoop.main.add(timer, forMode: .common) }
+        routingTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshRoutingHelper() }
+        }
+        if let timer = routingTimer { RunLoop.main.add(timer, forMode: .common) }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -297,7 +389,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         terminating = true
         logger.info("Stopping Trayscale subprocesses")
         refreshTimer?.invalidate()
+        routingTimer?.invalidate()
         refreshWork?.cancel()
+        controlToken?.cancel()
         stopInboxWait()
         watcher?.stop()
         ProcessExecutor.shared.cancelAllAndWait(timeout: 2.5)
@@ -313,6 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sleeping = false
         watcher?.reconnect()
         refreshStatus()
+        refreshRoutingHelper(force: true)
         ensureInboxWait()
     }
 
@@ -419,8 +514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateIcon() {
         guard let button = statusItem?.button else { return }
         let hasExit = preferences?.hasExitNode ?? peers.contains { $0.exitNode == true }
+        let exitSymbol = routingSnapshotIsFresh && routingStatus?.enabled == true && routingStatus?.ipv4Active == true
+            ? "globe" : "exclamationmark.triangle"
         let symbol = hovering ? "arrow.up.doc.fill" :
-            (!daemonReachable || !running ? "network.slash" : (hasExit ? "globe" : "network"))
+            (!daemonReachable || !running ? "network.slash" : (hasExit ? exitSymbol : "network"))
         let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "Tailscale")
             ?? NSImage(systemSymbolName: "network", accessibilityDescription: "Tailscale")
         icon?.isTemplate = true
@@ -430,7 +527,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let state = daemonReachable ? (running ? "Connected" : "Disconnected") : "Checking daemon connection"
         let transfers = sends.count + (receiveToken == nil ? 0 : 1)
         let transferSuffix = transfers > 0 ? " · \(transfers) \(transfers == 1 ? "transfer" : "transfers")" : ""
-        button.toolTip = "Tailscale: \(state)\(transferSuffix)"
+        let routingSuffix = hasExit ? " · Exit routing: \(routingSummary)" : ""
+        button.toolTip = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)"
         button.setAccessibilityLabel(button.toolTip ?? "Tailscale")
     }
 
@@ -445,8 +543,174 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 @MainActor
 private extension AppDelegate {
+    func refreshRoutingHelper(force: Bool = false) {
+        guard !terminating, !sleeping, !routingPollInFlight, !routingCommandInFlight, controlToken == nil else { return }
+        let interval: TimeInterval = managedRoutingEnabled && routingError == nil ? 2 : 10
+        if !force, let last = lastRoutingPoll, Date().timeIntervalSince(last) < interval { return }
+        lastRoutingPoll = Date()
+        routingPollInFlight = true
+        let generation = routingGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { try RouteHelperClient().request(.status) }
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                self.routingPollInFlight = false
+                guard self.routingGeneration == generation else { return }
+                switch result {
+                case .success(let response): self.applyRoutingResponse(response)
+                case .failure(let error):
+                    self.routingError = error.localizedDescription
+                    // Keep only the last-known opt-in state, never treat stale
+                    // route flags as current when the service is unavailable.
+                }
+                self.updateIcon()
+            }
+        }
+    }
+
+    func applyRoutingResponse(_ response: RouteHelperResponse) {
+        if let snapshot = response.status {
+            routingStatus = snapshot
+            defaults.set(snapshot.enabled, forKey: routingEnabledCacheKey)
+        }
+        routingError = response.ok ? nil : (response.error ?? "The routing helper could not complete the request.")
+        updateIcon()
+    }
+
+    func appendRoutingMenu(to menu: NSMenu) {
+        let routingMenu = NSMenu()
+        routingMenu.autoenablesItems = false
+        routingMenu.addItem(item(routingSummary))
+        if let snapshot = routingStatus, routingSnapshotIsFresh {
+            routingMenu.addItem(item("IPv4 routes: \(snapshot.ipv4Active ? "Installed" : "Not active")"))
+            routingMenu.addItem(item("IPv6 routes: \(snapshot.ipv6Active ? "Installed" : "Not active")"))
+        }
+        routingMenu.addItem(.separator())
+        let title: String
+        if routingCommandInFlight { title = "Updating Managed Routing…" }
+        else if routingStatus == nil { title = "Set Up Managed Exit Routing…" }
+        else { title = managedRoutingEnabled ? "Disable Managed Exit Routing" : "Enable Managed Exit Routing" }
+        let toggle = item(title, #selector(toggleManagedRouting), enabled: !routingCommandInFlight && controlToken == nil)
+        toggle.state = managedRoutingEnabled ? .on : .off
+        routingMenu.addItem(toggle)
+        routingMenu.addItem(item("Check Routes Now", #selector(reconcileManagedRouting),
+                                 enabled: !routingCommandInFlight && controlToken == nil))
+        routingMenu.addItem(item("Routing Details…", #selector(showRoutingDetails)))
+        routingMenu.addItem(item("Routing Helper Setup…", #selector(showRoutingHelperSetup)))
+        if managedRoutingEnabled {
+            routingMenu.addItem(.separator())
+            routingMenu.addItem(item("Existing LAN routes are preserved"))
+            routingMenu.addItem(item("Helper continues after this app quits"))
+        }
+        appendRoot("Managed Exit Routing: \(routingSummary)", submenu: routingMenu, to: menu)
+    }
+
+    @objc func toggleManagedRouting() {
+        guard !routingCommandInFlight, controlToken == nil else { return }
+        guard routingStatus != nil else { showRoutingHelperSetup(); return }
+        if managedRoutingEnabled {
+            if daemonReachable {
+                // Clear even when the cached daemon preferences report no exit
+                // node. The helper independently confirms before disabling.
+                runControl(["set", "--exit-node="],
+                           successTitle: "Managed Routing Disable Requested",
+                           successMessage: "The Exit Node was cleared and helper disable was requested. Check its status for route cleanup.",
+                           routing: .disableAfterClear)
+            } else {
+                performRoutingCommand(.disable)
+            }
+        } else {
+            performRoutingCommand(.enable)
+        }
+    }
+
+    @objc func reconcileManagedRouting() { performRoutingCommand(.reconcile) }
+
+    func performRoutingCommand(_ action: RouteHelperAction) {
+        guard !terminating, !routingCommandInFlight, controlToken == nil else { return }
+        routingCommandInFlight = true
+        routingGeneration += 1
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try RouteHelperClient().request(action) }
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                self.routingCommandInFlight = false
+                switch result {
+                case .success(let response):
+                    self.applyRoutingResponse(response)
+                    if response.ok {
+                        self.notify("Routing Request Accepted", response.status?.message ?? "Check Managed Exit Routing for the current route state.", system: false)
+                    } else {
+                        self.notify("Routing Needs Attention", response.error ?? "The helper did not accept the request. Check Routing Details.")
+                    }
+                case .failure(let error):
+                    self.routingError = error.localizedDescription
+                    self.notify("Routing Helper Unavailable", error.localizedDescription)
+                    if self.routingStatus == nil { self.showRoutingHelperSetup() }
+                }
+                self.updateIcon()
+                self.refreshRoutingHelper(force: true)
+            }
+        }
+    }
+
+    @objc func showRoutingDetails() {
+        var lines = ["Status: \(routingSummary)"]
+        if let snapshot = routingStatus {
+            lines.append("Helper message: \(snapshot.message)")
+            lines.append("Managed routing enabled: \(snapshot.enabled ? "Yes" : "No")")
+            lines.append("Daemon version: \(snapshot.daemonVersion ?? "Not observed")")
+            lines.append("Tailscale interface: \(snapshot.tunnelInterface ?? "Not identified")")
+            lines.append("Physical interface: \(snapshot.physicalInterface ?? "Not identified")")
+            lines.append("Last observed IPv4 routes: \(snapshot.ipv4Active ? "Installed" : "Not active")")
+            lines.append("Last observed IPv6 routes: \(snapshot.ipv6Active ? "Installed" : "Not active")")
+            let date = Date(timeIntervalSince1970: snapshot.updatedAt)
+            lines.append("Route check: \(DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .medium))")
+        }
+        if let error = routingError { lines.append("Error: \(error)") }
+        lines.append("The helper checks OS routes. This does not verify your external IP address or DNS path.")
+        lines.append("Existing LAN and other more-specific routes are preserved. The helper keeps managing routes when this menu app quits.")
+        showAlert("Managed Exit Routing", lines.joined(separator: "\n\n"))
+    }
+
+    @objc func showRoutingHelperSetup() {
+        guard let resources = Bundle.main.resourceURL else {
+            showAlert("Routing Helper Setup", "Reinstall Trayscale to obtain the bundled routing helper installer.")
+            return
+        }
+        let installer = resources.appendingPathComponent("install_route_helper.sh")
+        guard FileManager.default.fileExists(atPath: installer.path) else {
+            showAlert("Routing Helper Setup", "This app bundle does not include the routing helper installer. Rebuild or reinstall the current version of Trayscale.")
+            return
+        }
+        func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = "sudo /bin/bash \(quoted(installer.path)) --uid \(getuid()) --socket \(quoted(client.configuration.socketPath))"
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Install the Routing Helper Once"
+            alert.informativeText = "Run this command in Terminal with administrator permission. It installs a separate routing service for your user. Then choose Enable Managed Exit Routing in Trayscale. The Tailscale daemon remains the official upstream build."
+            let commandField = NSTextField(wrappingLabelWithString: command)
+            commandField.isSelectable = true
+            commandField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            commandField.cell?.lineBreakMode = .byCharWrapping
+            commandField.frame = NSRect(x: 0, y: 0, width: 540, height: 110)
+            alert.accessoryView = commandField
+            alert.addButton(withTitle: "Copy Install Command")
+            alert.addButton(withTitle: "Close")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+        }
+    }
+}
+
+@MainActor
+private extension AppDelegate {
     @objc func openMainMenu() {
         refreshStatus()
+        refreshRoutingHelper(force: true)
         presentMenu(mainMenu)
     }
 
@@ -483,7 +747,7 @@ private extension AppDelegate {
         else { headline = running ? "Connected · \(ip)" : "Disconnected · \(status?.backendState ?? "Unknown")" }
         menu.addItem(item(headline))
         let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : "Updating settings…",
-                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil)
+                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight)
         menu.addItem(toggle)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
@@ -500,7 +764,7 @@ private extension AppDelegate {
             exitMenu.addItem(.separator())
             let exitNodes = peers.filter { $0.exitNodeOption == true }
             let active = peers.first { $0.exitNode == true }
-            let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil)
+            let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil && !routingCommandInFlight)
             none.representedObject = TransferTarget(name: "None", address: "")
             none.state = (preferences?.hasExitNode ?? (active != nil)) ? .off : .on
             exitMenu.addItem(none)
@@ -508,26 +772,29 @@ private extension AppDelegate {
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
                 let entry = item(title, #selector(selectExitNode(_:)),
-                                 enabled: controlToken == nil && (peer.online == true || peer.exitNode == true))
+                                 enabled: controlToken == nil && !routingCommandInFlight && (peer.online == true || peer.exitNode == true))
                 entry.representedObject = TransferTarget(name: peer.displayName, address: peer.primaryAddress)
                 entry.state = peer.exitNode == true ? .on : .off
+                entry.toolTip = "Requires an enabled, prepared routing helper. Selection and route installation are reported separately."
                 exitMenu.addItem(entry)
             }
             exitMenu.addItem(.separator())
-            let lan = item("Allow Local LAN Access", #selector(toggleLANAccess),
-                           enabled: controlToken == nil && preferences?.exitNodeAllowLANAccess != nil && preferences?.hasExitNode == true)
-            lan.state = preferences?.exitNodeAllowLANAccess == true ? .on : .off
-            lan.toolTip = preferenceError ?? "Changes only LAN access without modifying the selected Exit Node."
+            let lan = item(managedRoutingEnabled ? "Existing LAN Routes Preserved" : "Allow Local LAN Access", #selector(toggleLANAccess),
+                           enabled: !managedRoutingEnabled && controlToken == nil && !routingCommandInFlight && preferences?.exitNodeAllowLANAccess != nil && preferences?.hasExitNode == true)
+            lan.state = managedRoutingEnabled ? .off : (preferences?.exitNodeAllowLANAccess == true ? .on : .off)
+            lan.toolTip = managedRoutingEnabled
+                ? "Managed routing preserves existing LAN and other specific routes. This mode does not enforce LAN blocking."
+                : (preferenceError ?? "Changes the daemon's LAN preference without modifying the selected Exit Node.")
             exitMenu.addItem(lan)
             exitMenu.addItem(.separator())
             let advertising = preferences?.advertisesExitNode == true
             let pending = advertising && status?.selfNode?.exitNodeOption == false
             let advertise = item(pending ? "Advertise as Exit Node · Pending Approval" : "Advertise as Exit Node",
-                                 #selector(toggleAdvertiseExitNode), enabled: controlToken == nil && preferences != nil)
+                                 #selector(toggleAdvertiseExitNode), enabled: controlToken == nil && !routingCommandInFlight && preferences != nil)
             advertise.state = advertising ? .on : .off
             exitMenu.addItem(advertise)
-            appendRoot(active.map { "Exit Node: \(cleanLabel($0.displayName))" } ??
-                       (preferences?.hasExitNode == true ? "Exit Node: Active" : "Exit Node: None"), submenu: exitMenu, to: menu)
+            appendRoot(active.map { "Exit Node Selected: \(cleanLabel($0.displayName))" } ??
+                       (preferences?.hasExitNode == true ? "Exit Node: Selected" : "Exit Node: None"), submenu: exitMenu, to: menu)
 
             let sendMenu = NSMenu()
             sendMenu.autoenablesItems = false
@@ -542,6 +809,9 @@ private extension AppDelegate {
             appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu)
             menu.addItem(.separator())
         }
+
+        appendRoutingMenu(to: menu)
+        menu.addItem(.separator())
 
         let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive))
         auto.state = autoReceiveEnabled ? .on : .off
@@ -565,7 +835,7 @@ private extension AppDelegate {
         menu.addItem(.separator())
         menu.addItem(item("Refresh Status", #selector(refreshNow), enabled: !refreshing))
         menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher)))
-        if watchError != nil || lastInboxError != nil || preferenceError != nil {
+        if watchError != nil || lastInboxError != nil || preferenceError != nil || (managedRoutingEnabled && routingError != nil) {
             menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics)))
         } else {
             menu.addItem(item("Installation Info…", #selector(showDiagnostics)))
@@ -576,6 +846,7 @@ private extension AppDelegate {
         menu.addItem(.separator())
         let quit = item("Quit Trayscale", #selector(quitApp))
         quit.keyEquivalent = "q"
+        quit.toolTip = "The independent routing helper keeps running after the menu app quits."
         menu.addItem(quit)
     }
 
@@ -589,7 +860,7 @@ private extension AppDelegate {
         return "\(peer.online == true ? "●" : "○") \(cleanLabel(peer.displayName))\(suffix)"
     }
 
-    @objc func refreshNow() { refreshStatus() }
+    @objc func refreshNow() { refreshStatus(); refreshRoutingHelper(force: true) }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
     @objc func quitApp() { NSApp.terminate(nil) }
 
@@ -610,6 +881,8 @@ private extension AppDelegate {
         if let error = watchError { lines.append("Event/Status Error: \(error)") }
         if let error = preferenceError { lines.append("Preferences Error: \(error)") }
         if let error = lastInboxError { lines.append("Receive Error: \(error)") }
+        lines.append("Managed Routing: \(routingSummary)")
+        if let error = routingError { lines.append("Routing Helper Error: \(error)") }
         lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
         showAlert("Trayscale Installation & Connection Info", lines.joined(separator: "\n\n"))
     }
@@ -655,37 +928,77 @@ private extension AppDelegate {
         guard let target = sender.representedObject as? TransferTarget else { return }
         // Deliberately omit --exit-node-allow-lan-access: preserve the current preference.
         runControl(["set", "--exit-node=\(target.address)"],
-                   successTitle: "Exit Node Updated",
-                   successMessage: target.address.isEmpty ? "Cleared Exit Node." : "Selected \(target.name).")
+                   successTitle: target.address.isEmpty ? "Exit Node Clear Requested" : "Exit Node Selection Saved",
+                   successMessage: target.address.isEmpty ? "The daemon accepted the request to clear its Exit Node. Check Managed Exit Routing for route recovery." : "Selected \(target.name). Check Managed Exit Routing for the observed IPv4 and IPv6 route state.",
+                   routing: target.address.isEmpty ? .clearExitNode : .selectExitNode)
     }
 
     @objc func toggleLANAccess() {
-        guard let previous = preferences?.exitNodeAllowLANAccess else { return }
+        guard !managedRoutingEnabled, let previous = preferences?.exitNodeAllowLANAccess else { return }
         runControl(["set", "--exit-node-allow-lan-access=\(!previous)"],
                    successTitle: "Local LAN Access Updated",
                    successMessage: previous ? "Disabled local LAN access." : "Enabled local LAN access.")
     }
 
-    func runControl(_ args: [String], successTitle: String, successMessage: String) {
-        guard controlToken == nil, !terminating else { return }
+    func runControl(_ args: [String], successTitle: String, successMessage: String,
+                    routing: RoutingControlMode = .ordinary) {
+        guard controlToken == nil, !routingCommandInFlight, !terminating else { return }
         let token = CancellationToken()
         controlToken = token
+        routingGeneration += 1
         let currentClient = client!
+        let shouldReconcile = managedRoutingEnabled || routing != .ordinary
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
-            let result = currentClient.runCLI(args, timeout: 30, cancellation: token)
+            let outcome = Result { () -> (CommandResult, RouteHelperResponse?, String?) in
+                if routing == .selectExitNode { _ = try ManagedRoutingOperations.prepareSelection(cancellation: token) }
+                // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
+                let result = currentClient.runCLI(args, timeout: 30, cancellation: token)
+                var helperResponse: RouteHelperResponse?
+                var helperError: String?
+                if shouldReconcile && !token.isCancelled {
+                    do {
+                        if result.succeeded && routing == .disableAfterClear {
+                            helperResponse = try ManagedRoutingOperations.disableAfterClearing(cancellation: token)
+                        } else {
+                            helperResponse = try RouteHelperClient().request(.reconcile)
+                        }
+                        if let response = helperResponse, !response.ok {
+                            helperError = response.error ?? "Managed route reconciliation was not accepted."
+                        }
+                    } catch { helperError = error.localizedDescription }
+                }
+                return (result, helperResponse, helperError)
+            }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.controlToken = nil
-                self.refreshStatus { [weak self] in
-                    guard let self else { return }
-                    if result.succeeded { self.notify(successTitle, successMessage) }
-                    else if result.cancelled { self.notify("Settings Request Cancelled", "Refreshed the current connection status.") }
-                    else if self.authURL != nil {
-                        self.notify("Tailscale Sign-In Required", "Choose 'Continue Sign In…' from the menu.")
-                    } else if result.timedOut {
-                        self.notify("Settings Request Timed Out", "Stopped waiting for a response. The daemon may still continue connecting; check the current status.")
-                    } else { self.notify("Tailscale Settings Failed", result.failureMessage) }
+                switch outcome {
+                case .failure(let error):
+                    self.notify("Exit Node Not Changed", error.localizedDescription)
+                    self.refreshRoutingHelper(force: true)
+                    if self.routingStatus == nil { self.showRoutingHelperSetup() }
+                    return
+                case .success(let (result, helperResponse, helperError)):
+                    if let response = helperResponse { self.applyRoutingResponse(response) }
+                    else if let error = helperError { self.routingError = error }
+                    self.refreshRoutingHelper(force: true)
+                    self.refreshStatus { [weak self] in
+                        guard let self else { return }
+                        if result.succeeded {
+                            if let error = helperError {
+                                let detail = routing == .clearExitNode || routing == .disableAfterClear
+                                    ? "The daemon accepted the clear request, but helper recovery is unavailable or not confirmed.\n\(error)"
+                                    : "The daemon accepted the setting, but managed routing is not confirmed.\n\(error)"
+                                self.notify("Routing Needs Attention", detail)
+                            } else { self.notify(successTitle, successMessage) }
+                        }
+                        else if result.cancelled { self.notify("Settings Request Cancelled", "Refreshed the current connection status.") }
+                        else if self.authURL != nil {
+                            self.notify("Tailscale Sign-In Required", "Choose 'Continue Sign In…' from the menu.")
+                        } else if result.timedOut {
+                            self.notify("Settings Request Timed Out", "Stopped waiting for a response. The daemon may still continue connecting; check the current status.")
+                        } else { self.notify("Tailscale Settings Failed", result.failureMessage) }
+                    }
                 }
             }
         }

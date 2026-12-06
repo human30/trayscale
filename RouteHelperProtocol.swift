@@ -1,0 +1,48 @@
+import Foundation
+
+// Shared, bounded protocol. Requests contain no commands, filesystem paths,
+// gateways, or route prefixes. The root helper discovers those independently.
+enum RouteHelperAction: String, Codable {
+    case status, enable, disable, reconcile
+}
+
+struct RouteHelperRequest: Codable {
+    var version: Int = 1
+    let action: RouteHelperAction
+
+    init(action: RouteHelperAction) { self.action = action }
+}
+
+struct RouteHelperStatus: Codable {
+    var protocolVersion: Int = 1
+    var enabled: Bool = false
+    var phase: String = "disabled"
+    var message: String = "Managed routing is disabled."
+    var daemonVersion: String?
+    var tunnelInterface: String?
+    var physicalInterface: String?
+    var ipv4Active: Bool = false
+    var ipv6Active: Bool = false
+    var updatedAt: TimeInterval = Date().timeIntervalSince1970
+}
+
+struct RouteHelperResponse: Codable {
+    var version: Int = 1
+    let ok: Bool
+    let status: RouteHelperStatus?
+    let error: String?
+
+    init(ok: Bool, status: RouteHelperStatus? = nil, error: String? = nil) {
+        self.ok = ok
+        self.status = status
+        self.error = error
+    }
+}
+
+enum RouteHelperLocation {
+    static let socketPath = "/var/run/trayscale-routing/control.sock"
+    static let configPath = "/Library/Application Support/TrayscaleRouting/config.json"
+    static let statePath = "/Library/Application Support/TrayscaleRouting/state.json"
+    static let maximumMessageBytes = 64 * 1024
+    static let helperLabel = "local.trayscale.routing"
+}
