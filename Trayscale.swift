@@ -135,7 +135,7 @@ private final class StatusBarDropView: NSView {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let logger = Logger(subsystem: "local.tailscaletray.app", category: "application")
+    private let logger = Logger(subsystem: "local.trayscale.app", category: "application")
     private let defaults = UserDefaults.standard
     private let autoReceiveKey = "TaildropAutoReceiveEnabled"
     private let downloadDirectoryKey = "TaildropDownloadDirectory"
@@ -204,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if geteuid() == 0 {
             let alert = NSAlert()
             alert.messageText = "Please run as a regular user"
-            alert.informativeText = "Do not run TailscaleTray with sudo or as root. Manage daemon permissions via the tailscaled operator setting instead."
+            alert.informativeText = "Do not run Trayscale with sudo or as root. Manage daemon permissions via the tailscaled operator setting instead."
             alert.runModal()
             NSApp.terminate(nil)
             return
@@ -214,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
             if existing.bundleURL?.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath() {
                 let alert = NSAlert()
-                alert.messageText = "Another TailscaleTray instance is already running"
+                alert.messageText = "Another Trayscale instance is already running"
                 alert.informativeText = "Please quit the running app from its menu and relaunch this one. Only one instance may run at a time so two apps do not access the same inbox simultaneously."
                 alert.runModal()
             }
@@ -227,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             client = TailscaleClient(configuration: try RuntimeConfiguration.load())
         } catch {
             let alert = NSAlert()
-            alert.messageText = "Please check TailscaleTray configuration"
+            alert.messageText = "Please check Trayscale configuration"
             alert.informativeText = error.localizedDescription
             alert.alertStyle = .critical
             alert.runModal()
@@ -236,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         notifier = NativeNotifier()
-        logger.info("TailscaleTray started")
+        logger.info("Trayscale started")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         mainMenu.delegate = self
         mainMenu.autoenablesItems = false
@@ -267,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
-        logger.info("Stopping TailscaleTray subprocesses")
+        logger.info("Stopping Trayscale subprocesses")
         refreshTimer?.invalidate()
         refreshWork?.cancel()
         stopInboxWait()
@@ -535,7 +535,7 @@ private extension AppDelegate {
             menu.addItem(item("Last Notice: \(cleanLabel(notice.title))", #selector(showLastNotice)))
         }
         menu.addItem(.separator())
-        let quit = item("Quit TailscaleTray", #selector(quitApp))
+        let quit = item("Quit Trayscale", #selector(quitApp))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
     }
@@ -561,7 +561,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -572,7 +572,7 @@ private extension AppDelegate {
         if let error = preferenceError { lines.append("Preferences Error: \(error)") }
         if let error = lastInboxError { lines.append("Receive Error: \(error)") }
         lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
-        showAlert("TailscaleTray Installation & Connection Info", lines.joined(separator: "\n\n"))
+        showAlert("Trayscale Installation & Connection Info", lines.joined(separator: "\n\n"))
     }
 
     func showAlert(_ title: String, _ message: String) {
@@ -898,7 +898,7 @@ private extension AppDelegate {
                 if waiting.isEmpty { return ReceiveOutcome(empty: true, result: nil, summary: nil) }
                 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                 guard FileManager.default.isWritableFile(atPath: destination.path) else {
-                    throw NSError(domain: "TailscaleTray", code: 1,
+                    throw NSError(domain: "Trayscale", code: 1,
                                   userInfo: [NSLocalizedDescriptionKey: "Cannot write to download folder: \(destination.path). Check folder permissions."])
                 }
                 let result = currentClient.runCLI(["file", "get", "--conflict=rename", "--verbose", "--", destination.path],
@@ -1001,7 +1001,7 @@ extension AppDelegate {
 
 @main
 @MainActor
-struct TailscaleTrayMain {
+struct TrayscaleMain {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

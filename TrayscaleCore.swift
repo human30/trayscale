@@ -16,11 +16,13 @@ struct RuntimeConfiguration {
         let environment = ProcessInfo.processInfo.environment
         let bundle = Bundle.main
         let candidates = ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
-        let binary = environment["TT_TAILSCALE_BINARY"]
+        let binary = environment["TRAYSCALE_TAILSCALE_BINARY"]
+            ?? environment["TT_TAILSCALE_BINARY"]
             ?? (bundle.object(forInfoDictionaryKey: "TSTailscaleBinary") as? String)
             ?? candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
             ?? "/opt/homebrew/bin/tailscale"
-        let socket = environment["TT_TAILSCALE_SOCKET"]
+        let socket = environment["TRAYSCALE_TAILSCALE_SOCKET"]
+            ?? environment["TT_TAILSCALE_SOCKET"]
             ?? (bundle.object(forInfoDictionaryKey: "TSSocketPath") as? String)
             ?? "/var/run/tailscaled.socket"
 
@@ -160,7 +162,7 @@ private final class PipeCollector {
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
             throw TailscaleClientError.invalidResponse("Failed to prepare process output pipe.")
         }
-        let queue = DispatchQueue(label: "local.tailscaletray.pipe.\(UUID().uuidString)", qos: .utility)
+        let queue = DispatchQueue(label: "local.trayscale.pipe.\(UUID().uuidString)", qos: .utility)
         let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source = reader
         reader.setEventHandler { [weak self] in self?.readAvailable() }
@@ -537,7 +539,7 @@ struct ReceiveSummary: Equatable {
 final class TailscaleClient {
     let configuration: RuntimeConfiguration
     private let executor: ProcessExecutor
-    private let statusMarker = "\n__TAILSCALE_TRAY_HTTP_STATUS__:"
+    private let statusMarker = "\n__TRAYSCALE_HTTP_STATUS__:"
 
     init(configuration: RuntimeConfiguration, executor: ProcessExecutor = .shared) {
         self.configuration = configuration
@@ -730,7 +732,7 @@ final class BusStreamDecoder {
 final class TailscaleBusWatcher {
     private let client: TailscaleClient
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "local.tailscaletray.bus", qos: .utility)
+    private let queue = DispatchQueue(label: "local.trayscale.bus", qos: .utility)
     private let retry = DispatchSemaphore(value: 0)
     private var stopped = true
     private var hasWorker = false

@@ -1,4 +1,4 @@
-# TailscaleTray (`trayscale`) 2.1.0
+# Trayscale 2.2.0
 
 A lightweight native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon, adding quick connection controls, Exit Node switching, and Taildrop file sending/auto-receiving.
 
@@ -19,7 +19,7 @@ sudo brew services start tailscale
 sudo tailscale set --operator=$USER
 ```
 
-Then install and start TailscaleTray from the Homebrew tap:
+Then install and start Trayscale from the Homebrew tap:
 
 ```bash
 brew tap human30/tap
@@ -43,7 +43,7 @@ bash install.sh
 
 Do **not** run with `sudo`.
 
-By default, `install.sh` compiles the Swift source locally, ad-hoc signs and verifies the app bundle, installs it to `~/Applications/TailscaleTray.app`, and launches it in the menu bar.
+By default, `install.sh` compiles the Swift source locally, ad-hoc signs and verifies the app bundle, installs it to `~/Applications/Trayscale.app`, and launches it in the menu bar.
 
 If Command Line Tools are not installed yet:
 
@@ -73,11 +73,11 @@ Selected CLI and socket paths are recorded in the app bundle's `Info.plist`, and
 | `bash install.sh --no-login` | Remove this app's login LaunchAgent, then install and launch |
 | `bash install.sh --login --no-launch` | Install and enable login auto-start without launching now |
 | `bash install.sh --app-dir "$HOME/Applications"` | Install to a custom directory |
-| `bash install.sh --build-only` | Build `dist/TailscaleTray.app` only (skips daemon check, launch, and login settings) |
+| `bash install.sh --build-only` | Build `dist/Trayscale.app` only (skips daemon check, launch, and login settings) |
 | `bash install.sh --local` | Build and run from project `dist/` without changing user login settings |
 | `bash install.sh --help` | Show all options |
 
-Updates compile and verify the new bundle in a staging directory before gracefully stopping and backing up the previous version (`TailscaleTray.backup.<timestamp>.<rand>`). If replacement fails, the previous app and LaunchAgent are restored automatically.
+Updates compile and verify the new bundle in a staging directory before gracefully stopping and backing up the previous version (`Trayscale.backup.<timestamp>.<rand>`). If replacement fails, the previous app and LaunchAgent are restored automatically.
 
 ## Features
 
@@ -114,8 +114,8 @@ Open **Installation Info…** (or **Check Connection & Permissions…** when an 
 
 | File | Purpose |
 |---|---|
-| `TailscaleTray.swift` | AppKit menu bar UI, drag-and-drop, preferences, notifications, transfer state |
-| `TailscaleCore.swift` | Models, Unix-socket LocalAPI client, NDJSON bus stream decoder, bounded subprocess executor |
+| `Trayscale.swift` | AppKit menu bar UI, drag-and-drop, preferences, notifications, transfer state |
+| `TrayscaleCore.swift` | Models, Unix-socket LocalAPI client, NDJSON bus stream decoder, bounded subprocess executor |
 | `install.sh` | Environment check, Swift compile, `.app` bundle creation, ad-hoc codesign, transactional install/backup |
 | `script/build_and_run.sh` | Local dev build/run wrapper delegating to `install.sh --local` |
 | `script/test.sh` | Shell syntax, mocked installer flow tests, and Swift core unit tests |

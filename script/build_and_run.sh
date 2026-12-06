@@ -33,14 +33,14 @@ else
     "$ROOT_DIR/install.sh" --local
 fi
 if [ "$VERIFY" -eq 1 ]; then
-    /usr/bin/osascript -l JavaScript - "$ROOT_DIR/dist/TailscaleTray.app" <<'JXA'
+    /usr/bin/osascript -l JavaScript - "$ROOT_DIR/dist/Trayscale.app" <<'JXA'
 ObjC.import('AppKit');
 ObjC.import('Foundation');
 function run(argv) {
     const expected = ObjC.unwrap($(argv[0]).stringByStandardizingPath.stringByResolvingSymlinksInPath);
     const deadline = Date.now() + 10000;
     do {
-        const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('local.tailscaletray.app');
+        const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('local.trayscale.app');
         for (let i = 0; i < apps.count; i++) {
             const app = apps.objectAtIndex(i);
             if (app.bundleURL && ObjC.unwrap(app.bundleURL.path.stringByStandardizingPath.stringByResolvingSymlinksInPath) === expected) {
@@ -55,5 +55,5 @@ JXA
 fi
 if [ "$LOGS" -eq 1 ]; then
     printf '%s\n' 'Streaming app logs. Press Ctrl+C to stop.'
-    /usr/bin/log stream --style compact --level info --predicate 'subsystem == "local.tailscaletray.app"'
+    /usr/bin/log stream --style compact --level info --predicate 'subsystem == "local.trayscale.app"'
 fi

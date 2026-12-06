@@ -18,7 +18,7 @@ import unittest
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
-BUNDLE_ID = "local.tailscaletray.app"
+BUNDLE_ID = "local.trayscale.app"
 
 MOCK = r'''#!/usr/bin/env python3
 import json, os, pathlib, plistlib, shutil, sys
@@ -58,7 +58,7 @@ elif name == 'osascript':
 elif name == 'launchctl':
     if args[0] == 'print' and not os.environ.get('MOCK_AGENT_LOADED'): fail()
 elif name == 'mv':
-    if os.environ.get('MOCK_FAIL_PUBLISH') and '.tailscaletray-stage.' in args[0] and args[0].endswith('TailscaleTray.app'): fail()
+    if os.environ.get('MOCK_FAIL_PUBLISH') and '.trayscale-stage.' in args[0] and args[0].endswith('Trayscale.app'): fail()
     shutil.move(args[0], args[1])
 elif name == 'open':
     if os.environ.get('MOCK_FAIL_OPEN'): fail()
@@ -135,14 +135,14 @@ class InstallerTest(unittest.TestCase):
         self.installer = self.project / "install.sh"
         self.installer.write_text(text)
         self.installer.chmod(0o755)
-        for name in ("TailscaleTray.swift", "TailscaleCore.swift"):
+        for name in ("Trayscale.swift", "TrayscaleCore.swift"):
             (self.project / name).write_text("// mock compiler fixture\n")
         self.cli = self.root / "tailscale 'quote' & $(id)"
         self.cli.write_text("#!/bin/sh\nexit 0\n")
         self.cli.chmod(0o755)
         self.app_parent = self.root / "Applications space 'üser' & $(id)"
         self.app_parent.mkdir()
-        self.app = self.app_parent / "TailscaleTray.app"
+        self.app = self.app_parent / "Trayscale.app"
         self.agent = self.user_dir / "Library/LaunchAgents" / (BUNDLE_ID + ".plist")
         self.env = dict(os.environ, INSTALL_TEST_LOG=str(self.log), MOCK_BAD_SOCKET=str(self.bad_socket))
 
@@ -162,7 +162,7 @@ class InstallerTest(unittest.TestCase):
     def existing_app(self):
         contents = self.app / "Contents"
         (contents / "MacOS").mkdir(parents=True)
-        (contents / "MacOS/TailscaleTray").write_text("old-binary")
+        (contents / "MacOS/Trayscale").write_text("old-binary")
         (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": BUNDLE_ID}))
 
     def existing_agent(self):
@@ -173,10 +173,10 @@ class InstallerTest(unittest.TestCase):
         self.existing_app()
         result = self.invoke("--no-launch", env={"MOCK_FAIL_SIGN": "1", "MOCK_RUNNING": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.app / "Contents/MacOS/TailscaleTray").read_text(), "old-binary")
+        self.assertEqual((self.app / "Contents/MacOS/Trayscale").read_text(), "old-binary")
         self.assertEqual(self.calls("osascript"), [])
         self.assertEqual(self.calls("open"), [])
-        self.assertFalse(list(self.app_parent.glob(".tailscaletray-stage.*")))
+        self.assertFalse(list(self.app_parent.glob(".trayscale-stage.*")))
 
     def test_paths_are_literal_and_compile_contract_is_pinned(self):
         result = self.invoke("--no-launch")
@@ -185,14 +185,14 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(info["TSTailscaleBinary"], str(self.cli))
         self.assertEqual(info["TSSocketPath"], str(self.good_socket))
         self.assertEqual(info["CFBundleIdentifier"], BUNDLE_ID)
-        self.assertEqual(info["CFBundleShortVersionString"], "2.1.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "2.2.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "13.0")
         self.assertTrue(info["LSUIElement"])
         compile_args = next(args for args in self.calls("xcrun") if "-o" in args)
         self.assertIn("arm64-apple-macosx13.0", compile_args)
         self.assertIn("-parse-as-library", compile_args)
         self.assertEqual(compile_args[compile_args.index("-swift-version") + 1], "5")
-        self.assertIn(str(self.project / "TailscaleCore.swift"), compile_args)
+        self.assertIn(str(self.project / "TrayscaleCore.swift"), compile_args)
         self.assertTrue(all(args[0] == "--disable" for args in self.calls("curl")))
         self.assertFalse(self.agent.exists())
 
@@ -201,9 +201,9 @@ class InstallerTest(unittest.TestCase):
         self.existing_agent()
         result = self.invoke("--no-launch", env={"MOCK_RUNNING": "1", "MOCK_AGENT_LOADED": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        backups = list(self.app_parent.glob("TailscaleTray.backup.*"))
+        backups = list(self.app_parent.glob("Trayscale.backup.*"))
         self.assertEqual(len(backups), 1)
-        self.assertEqual((backups[0] / "TailscaleTray.app/Contents/MacOS/TailscaleTray").read_text(), "old-binary")
+        self.assertEqual((backups[0] / "Trayscale.app/Contents/MacOS/Trayscale").read_text(), "old-binary")
         self.assertTrue(plistlib.loads((backups[0] / "login-agent.plist").read_bytes())["TestPrevious"])
         agent = plistlib.loads(self.agent.read_bytes())
         self.assertTrue(agent["RunAtLoad"])
@@ -226,7 +226,7 @@ class InstallerTest(unittest.TestCase):
         result = self.invoke("--no-login", "--no-launch")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.agent.exists())
-        self.assertEqual(len(list(self.app_parent.glob("TailscaleTray.backup.*/login-agent.plist"))), 1)
+        self.assertEqual(len(list(self.app_parent.glob("Trayscale.backup.*/login-agent.plist"))), 1)
 
     def test_default_launch_is_once_without_login_enrollment(self):
         result = self.invoke()
@@ -239,7 +239,7 @@ class InstallerTest(unittest.TestCase):
         missing_socket = self.root / "not-installed/tailscaled.sock"
         result = self.invoke("--build-only", "--tailscale", str(missing_cli), "--socket", str(missing_socket), base=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        output = self.project / "dist/TailscaleTray.app"
+        output = self.project / "dist/Trayscale.app"
         info = plistlib.loads((output / "Contents/Info.plist").read_bytes())
         self.assertEqual(info["TSTailscaleBinary"], str(missing_cli))
         self.assertEqual(info["TSSocketPath"], str(missing_socket))
@@ -248,11 +248,11 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.calls("open"), [])
 
     def test_build_only_refuses_to_replace_running_dist_app(self):
-        self.app = self.project / "dist/TailscaleTray.app"
+        self.app = self.project / "dist/Trayscale.app"
         self.existing_app()
         result = self.invoke("--build-only", "--tailscale", str(self.cli), base=False, env={"MOCK_RUNNING": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.app / "Contents/MacOS/TailscaleTray").read_text(), "old-binary")
+        self.assertEqual((self.app / "Contents/MacOS/Trayscale").read_text(), "old-binary")
         self.assertEqual([args[-1] for args in self.calls("osascript")], ["count"])
         self.assertEqual(self.calls("open"), [])
         self.assertEqual(self.calls("mv"), [])
@@ -277,7 +277,7 @@ class InstallerTest(unittest.TestCase):
         previous_agent = self.agent.read_bytes()
         result = self.invoke("--no-launch", env={"MOCK_RUNNING": "1", "MOCK_FAIL_STOP": "1", "MOCK_AGENT_LOADED": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.app / "Contents/MacOS/TailscaleTray").read_text(), "old-binary")
+        self.assertEqual((self.app / "Contents/MacOS/Trayscale").read_text(), "old-binary")
         self.assertEqual(self.agent.read_bytes(), previous_agent)
         self.assertEqual(self.calls("launchctl"), [])
         self.assertEqual(self.calls("open"), [])
@@ -288,7 +288,7 @@ class InstallerTest(unittest.TestCase):
         previous_agent = self.agent.read_bytes()
         result = self.invoke("--no-launch", env={"MOCK_RUNNING": "1", "MOCK_AGENT_LOADED": "1", "MOCK_FAIL_PUBLISH": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.app / "Contents/MacOS/TailscaleTray").read_text(), "old-binary")
+        self.assertEqual((self.app / "Contents/MacOS/Trayscale").read_text(), "old-binary")
         self.assertEqual(self.agent.read_bytes(), previous_agent)
         actions = [args[0] for args in self.calls("launchctl")]
         self.assertEqual(actions, ["print", "bootout", "bootstrap"])
@@ -301,7 +301,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.agent.read_bytes(), old)
         self.assertEqual(self.calls("launchctl"), [])
-        self.assertTrue((self.project / "dist/TailscaleTray.app").is_dir())
+        self.assertTrue((self.project / "dist/Trayscale.app").is_dir())
 
 
 if __name__ == "__main__":

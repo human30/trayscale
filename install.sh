@@ -4,8 +4,8 @@ set -euo pipefail
 umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-APP_NAME="TailscaleTray"
-BUNDLE_ID="local.tailscaletray.app"
+APP_NAME="Trayscale"
+BUNDLE_ID="local.trayscale.app"
 APP_PARENT="$HOME/Applications"
 CLI_OVERRIDE=""
 SOCKET_OVERRIDE=""
@@ -102,7 +102,7 @@ function run(argv) {
         $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.1));
     }
     if (matches.some(function (app) { return !app.isTerminated; })) {
-        throw new Error('Running TailscaleTray did not quit. Please finish active transfers, quit from the menu bar, and try again.');
+        throw new Error('Running Trayscale did not quit. Please finish active transfers, quit from the menu bar, and try again.');
     }
     return matches.length;
 }
@@ -117,11 +117,11 @@ cleanup() {
         if [ "$NEW_APP_MOVED" -eq 1 ] && [ -d "$APP_PATH" ]; then
             /bin/mv "$APP_PATH" "$STAGE_DIR/failed-new.app" || true
         fi
-        if [ "$OLD_APP_MOVED" -eq 1 ] && [ -d "$BACKUP_DIR/TailscaleTray.app" ]; then
+        if [ "$OLD_APP_MOVED" -eq 1 ] && [ -d "$BACKUP_DIR/Trayscale.app" ]; then
             if [ ! -e "$APP_PATH" ]; then
-                /bin/mv "$BACKUP_DIR/TailscaleTray.app" "$APP_PATH" || true
+                /bin/mv "$BACKUP_DIR/Trayscale.app" "$APP_PATH" || true
             else
-                printf 'Automatic restore failed. Previous app preserved at: %s\n' "$BACKUP_DIR/TailscaleTray.app" >&2
+                printf 'Automatic restore failed. Previous app preserved at: %s\n' "$BACKUP_DIR/Trayscale.app" >&2
             fi
         fi
         if [ "$AGENT_CHANGED" -eq 1 ]; then
@@ -168,10 +168,10 @@ fi
 TASK_ARCH="$(/usr/bin/uname -m)"
 case "$TASK_ARCH" in arm64|x86_64) ;; *) fail "Unsupported Mac architecture: $TASK_ARCH" ;; esac
 SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)" || fail "macOS SDK not found."
-for source_file in TailscaleTray.swift TailscaleCore.swift; do
+for source_file in Trayscale.swift TrayscaleCore.swift; do
     [ -f "$ROOT_DIR/$source_file" ] || fail "Missing source file: $source_file"
 done
-WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/tailscaletray-check.XXXXXX")"
+WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-check.XXXXXX")"
 
 CLI_PATH="$CLI_OVERRIDE"
 if [ -z "$CLI_PATH" ]; then
@@ -245,7 +245,7 @@ if [ "$MODE" = "install" ] && [ -e "$AGENT_PATH" ]; then
     HAD_AGENT=1
 fi
 
-STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.tailscaletray-stage.XXXXXX")"
+STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
 STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 CONTENTS="$STAGED_APP/Contents"
 /bin/mkdir -p "$CONTENTS/MacOS"
@@ -253,7 +253,7 @@ say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
 /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
     -sdk "$SDK_PATH" -target "$TASK_ARCH-apple-macosx13.0" \
     -framework Cocoa -framework UserNotifications \
-    "$ROOT_DIR/TailscaleTray.swift" "$ROOT_DIR/TailscaleCore.swift" \
+    "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" \
     -o "$CONTENTS/MacOS/$APP_NAME"
 
 INFO_PLIST="$CONTENTS/Info.plist"
@@ -264,8 +264,8 @@ plist_string CFBundleIdentifier "$BUNDLE_ID"
 plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
-plist_string CFBundleShortVersionString 2.1.0
-plist_string CFBundleVersion 2.1.0
+plist_string CFBundleShortVersionString 2.2.0
+plist_string CFBundleVersion 2.2.0
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
@@ -282,7 +282,7 @@ WRITE_AGENT=0
 if [ "$MODE" = "install" ] && { [ "$LOGIN_MODE" = "enable" ] || { [ "$LOGIN_MODE" = "preserve" ] && [ "$HAD_AGENT" -eq 1 ]; }; }; then
     WRITE_AGENT=1
     /bin/mkdir -p "$(dirname "$AGENT_PATH")"
-    AGENT_TEMP="$(/usr/bin/mktemp "$(dirname "$AGENT_PATH")/.tailscaletray-login.XXXXXX")"
+    AGENT_TEMP="$(/usr/bin/mktemp "$(dirname "$AGENT_PATH")/.trayscale-login.XXXXXX")"
     /bin/rm -f "$AGENT_TEMP"
     /usr/bin/plutil -create xml1 "$AGENT_TEMP"
     /usr/bin/plutil -insert Label -string "$BUNDLE_ID" "$AGENT_TEMP"
@@ -304,7 +304,7 @@ if [ "$MODE" = "build" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
     fail "Existing app in dist/ is running; refusing to replace. Quit from the app menu and run --build-only again."
 fi
 if [ -e "$APP_PATH" ] || [ "$HAD_AGENT" -eq 1 ]; then
-    BACKUP_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/TailscaleTray.backup.$(/bin/date +%Y%m%d-%H%M%S).XXXXXX")"
+    BACKUP_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/Trayscale.backup.$(/bin/date +%Y%m%d-%H%M%S).XXXXXX")"
 fi
 if [ "$HAD_AGENT" -eq 1 ]; then /bin/cp -p "$AGENT_PATH" "$BACKUP_DIR/login-agent.plist"; fi
 TX_ACTIVE=1
