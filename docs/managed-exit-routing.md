@@ -98,6 +98,8 @@ Real-network acceptance remains separate. Record macOS and Tailscale versions, i
 | IPv4 and dual-stack connections | External IPv4/IPv6 egress matches the intended Exit Node; uncovered IPv6 is reported accurately |
 | LAN access and DNS | Required LAN services remain reachable; independently check the resolver path and its suitability |
 | Daemon restart and `utun` renumbering | New interface detection replaces only old owned routes |
+| Official Tailscale update | The official daemon updates normally; compatible LocalAPI responses and current routes are rediscovered without a daemon patch |
+| Exit-server endpoint change and direct/DERP transition | Transport reconnects through the current physical path without stale endpoint-IP exceptions; Exit Node egress is restored |
 | Sleep/wake and Wi-Fi/Ethernet switching | Current physical gateways are used, with no stale-gateway restoration |
 | Helper termination and restart | Journal recovery handles uncertain operations without claiming another program's routes |
 | Existing VPN or conflicting routes | Conflicts are reported and foreign routes remain intact |

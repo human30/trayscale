@@ -5,16 +5,27 @@ Tailscale CLI and daemon unchanged. It is based on upstream Trayscale v2.3.0
 (`abbbc01a63c455799f98325097164555088afc0f`).
 
 The development workspace is Linux and has no Swift compiler. Portable shell
-and mocked installer checks can run here; Swift compilation, macOS API linking,
-and the helper's nonprivileged fixture self-test are delegated to GitHub Actions.
-The workflow does not install a LaunchDaemon or change real network routes.
+and mocked installer checks ran here. Native checks also passed in
+[GitHub Actions run 47658947435](https://github.com/human30/trayscale/actions/runs/47658947435)
+for implementation commit `b98a2eddaee8559e3ee132a7fbd9f2218218a519` on December 6,
+2026. That runner used macOS 15.8.2 on arm64; app builds target macOS 13+ in Swift
+5 language mode. The workflow did not install a LaunchDaemon, contact a live
+daemon, or change real network routes.
 
 | Branch check | Result |
 |---|---|
 | Shell syntax | Passed for the app installer, build wrapper, test runner, and helper install/uninstall scripts. |
 | Portable installer tests | Passed after merging v2.3.0: 15 app installer tests and 16 privileged-helper installer/uninstaller tests. All system operations are mocked. |
-| Route policy and recovery fixtures | Added scenarios for activation, current-interface handover, conflicts, missing default recovery, ownership, crashes, and uncertain subprocess outcomes. Execution awaits macOS CI. |
-| Native app/helper build and fixture self-test | Awaiting macOS CI; not executable in this Linux workspace. |
+| Swift core checks | Passed in macOS CI, including subprocess timeout/cancellation and daemon protocol fixtures. |
+| Route policy and recovery fixtures | All checks passed in macOS CI, covering activation, current-interface handover, conflicts, missing default recovery, ownership, crashes, and uncertain subprocess outcomes. |
+| Helper adapter self-test | Passed in macOS CI: protocol framing, IPv4/IPv6 route-table parsing, address normalization, and runtime socket-directory permissions. |
+| Native app/helper build | Both binaries compiled and the app bundle was produced successfully in macOS CI. |
+| Bundle integrity and resources | Both ad-hoc signatures verified; helper install/uninstall resources and Info.plist passed checks. |
+| Source checksums | All 22 listed files passed in the implementation commit. |
+
+Swift emitted sendability warnings for the menu app's existing subprocess/client
+types captured by background closures. The Swift 5 build passed; this does not
+claim complete Swift 6 strict-concurrency compatibility.
 
 Live administrator installation, network handover, sleep/wake, exit-server
 roaming, DERP fallback, external IPv4/IPv6 egress, and DNS behavior still need the
