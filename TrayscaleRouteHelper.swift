@@ -444,7 +444,7 @@ private final class RouteController {
     private let lock = NSLock()
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.3.0")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.4.0")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false

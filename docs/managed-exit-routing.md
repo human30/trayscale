@@ -1,22 +1,42 @@
 # Managed Exit Routing
 
-Managed Exit Routing is an **unreleased, opt-in extension** on `codex/managed-exit-routing` for using another device as an Exit Node with open-source macOS `tailscaled`. Tailscale's [macOS comparison](https://tailscale.com/docs/concepts/macos-variants) documents that this client role is unsupported by the headless variant. Trayscale's separate helper supplies macOS route management for this use case; it does not turn that into an officially supported Tailscale configuration.
+Managed Exit Routing is an **opt-in extension** introduced in Trayscale 2.4.0 for using another device as an Exit Node with open-source macOS `tailscaled`. Tailscale's [macOS comparison](https://tailscale.com/docs/concepts/macos-variants) documents that this client role is unsupported by the headless variant. Trayscale's separate helper supplies macOS route management for this use case; it does not turn that into an officially supported Tailscale configuration.
 
 The upstream `tailscaled` binary remains stock. This feature does not patch, pin, replace, or restart it. Advertising this Mac as an Exit Node remains a separate daemon setting introduced in Trayscale 2.3.0.
 
 ## Install and enable
 
-Use an already working, logged-in headless daemon and the regular user's operator access for changing Tailscale preferences. The routing helper additionally requires a root-owned daemon socket with trusted parent directories; `/var/run/tailscaled.socket` is the usual path. The released Homebrew formula does not yet bundle this helper.
+Use an already working, logged-in headless daemon and the regular user's operator access for changing Tailscale preferences. The routing helper additionally requires a root-owned daemon socket with trusted parent directories; `/var/run/tailscaled.socket` is the usual path.
 
-Build the branch as your regular user:
+### Option A: Homebrew (Recommended)
+
+Install `trayscale` from `human30/tap`:
 
 ```bash
-git clone --branch codex/managed-exit-routing https://github.com/human30/trayscale.git
+brew tap human30/tap
+brew install trayscale
+brew services start trayscale
+```
+
+Review and run the bundled helper installer in Terminal:
+
+```bash
+sudo /bin/bash "$(brew --prefix)/opt/trayscale/Trayscale.app/Contents/Resources/install_route_helper.sh" \
+  --uid "$(id -u)" \
+  --socket /var/run/tailscaled.socket
+```
+
+### Option B: Source install
+
+Build from source as your regular user:
+
+```bash
+git clone https://github.com/human30/trayscale.git
 cd trayscale
 bash install.sh --socket /var/run/tailscaled.socket
 ```
 
-The ordinary installer builds and ad-hoc signs both binaries, installs the menu app, and bundles the helper scripts. It performs no privileged service installation. For an existing clone, switch to the branch before building. Use `--tailscale /absolute/path/to/tailscale` if the standard Homebrew CLI paths do not apply.
+The ordinary installer builds and ad-hoc signs both binaries, installs the menu app, and bundles the helper scripts. It performs no privileged service installation. Use `--tailscale /absolute/path/to/tailscale` if the standard Homebrew CLI paths do not apply.
 
 Review and run the separate helper installer in Terminal:
 
@@ -69,10 +89,10 @@ After a crash or uncertain command result, recovery compares the pending action 
 
 To stop managed routing, use **Disable Managed Exit Routing**. If an Exit Node is selected, the app requests that it be cleared before asking the helper to disable; check the resulting route status.
 
-Before uninstalling, choose **Exit Node → None**, wait for route recovery, then run:
+Before uninstalling, choose **Exit Node → None**, wait for route recovery, then run (using your app bundle path, e.g. `$(brew --prefix)/opt/trayscale/Trayscale.app` or `$HOME/Applications/Trayscale.app`):
 
 ```bash
-sudo /bin/bash "$HOME/Applications/Trayscale.app/Contents/Resources/uninstall_route_helper.sh"
+sudo /bin/bash "$(brew --prefix)/opt/trayscale/Trayscale.app/Contents/Resources/uninstall_route_helper.sh"
 ```
 
 The uninstaller checks that a running daemon has no selected Exit Node, stops only the routing helper, waits for its graceful shutdown, and runs the final owned-route cleanup. It removes the helper binary, LaunchDaemon plist, and config only after cleanup succeeds. On failure it preserves the executable and recovery files for another attempt.

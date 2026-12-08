@@ -1,20 +1,16 @@
-# Trayscale 2.3.0
+# Trayscale 2.4.0
 
-A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, and send or automatically receive Taildrop files.
-
-**Unreleased on this branch:** optional **Managed Exit Routing** adds a separate routing helper for using another device as an Exit Node with the stock macOS daemon. It requires an explicit administrator installation and is disabled until you enable it. [Setup, design, and validation](docs/managed-exit-routing.md)
+A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
 ## Scope & Requirements
 
 - **Requirements**: macOS 13+ with Xcode Command Line Tools or Xcode (Swift 5.7+).
 - **Open-source / headless `tailscaled` only**: Connects to an already running `tailscaled` Unix socket. Not intended for the official App Store or Standalone GUI Tailscale app.
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
-- **Optional routing service**: Source builds bundle a separate helper; the ordinary installer does not install or start it. Once separately installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
+- **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
 ## Install with Homebrew (Recommended)
-
-The released Homebrew formula does not yet bundle the unreleased Managed Exit Routing helper. Use the [branch source instructions](docs/managed-exit-routing.md#install-and-enable) to try that feature; the commands below install the released menu bar app.
 
 Make sure the open-source `tailscale` formula and daemon are installed and running, and grant your user operator permissions if you want Taildrop receive / settings controls without `sudo`:
 
@@ -32,6 +28,8 @@ brew install trayscale
 brew services start trayscale
 ```
 
+`human30/tap/trayscale` also bundles the optional **Managed Exit Routing** helper and its administrator install/uninstall scripts under `$(brew --prefix)/opt/trayscale/Trayscale.app/Contents/Resources/`. Installing or starting that root service remains optional and explicit. [Managed Exit Routing setup](docs/managed-exit-routing.md#install-and-enable)
+
 Common Homebrew commands:
 
 - Launch manually once: `trayscale`
@@ -48,9 +46,7 @@ bash install.sh
 
 Do **not** run with `sudo`.
 
-By default, `install.sh` compiles the Swift source locally, ad-hoc signs and verifies the app bundle, installs it to `~/Applications/Trayscale.app`, and launches it in the menu bar.
-
-On this branch it also builds and signs the optional helper and places its administrator install/uninstall scripts in the app's `Contents/Resources`. Building or updating the app does not install or update the root service. Follow [Managed Exit Routing setup](docs/managed-exit-routing.md#install-and-enable) for that separate step.
+By default, `install.sh` compiles the Swift source locally, ad-hoc signs and verifies the app bundle, installs it to `~/Applications/Trayscale.app`, and launches it in the menu bar. It also builds and signs the optional helper and places its administrator install/uninstall scripts in the app's `Contents/Resources`. Building or updating the app does not install or update the root service. Follow [Managed Exit Routing setup](docs/managed-exit-routing.md#install-and-enable) for that separate step.
 
 If Command Line Tools are not installed yet:
 
@@ -111,7 +107,7 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 - Use **Connect Tailscale** or **Disconnect Tailscale** to run `tailscale up` or `tailscale down`.
 - **Advertise as Exit Node** lets other devices route traffic through this Mac. Open-source macOS `tailscaled` supports advertising. Enable the toggle, then approve the Mac as an Exit Node in the Tailscale admin console unless your tailnet policy approves it automatically. The menu shows **Pending Approval** while the daemon advertises a default route and reports that the Mac is not yet an Exit Node option. [Tailscale Exit Node guide](https://tailscale.com/docs/features/exit-nodes)
-- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. On this branch, first install and enable **Managed Exit Routing**, then select a peer. The app requires a prepared helper before changing that selection. **None** clears the selection and requests route recovery. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. First install and enable **Managed Exit Routing**, then select a peer. The app requires a prepared helper before changing that selection. **None** clears the selection and requests route recovery. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
 - **Managed Exit Routing** reports observed IPv4 and IPv6 routes separately. It preserves existing LAN and other more-specific routes; native LAN blocking is not provided. Brief interruptions and fallback to the physical connection are possible, and there is no kill switch or DNS-path verification. **Allow Local LAN Access** remains a daemon preference outside managed mode. [Routing behavior and limits](docs/managed-exit-routing.md#behavior-and-limits)
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 

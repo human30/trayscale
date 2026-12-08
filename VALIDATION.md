@@ -1,13 +1,11 @@
-# Managed Exit Routing validation (unreleased)
+# Trayscale v2.4.0 validation
 
-This branch adds a separate privileged route helper while keeping the official
-Tailscale CLI and daemon unchanged. It is based on upstream Trayscale v2.3.0
-(`abbbc01a63c455799f98325097164555088afc0f`).
+This release merges opt-in **Managed Exit Routing** (separate privileged route helper keeping the official Tailscale CLI and daemon unchanged) onto `main`.
 
-## Local branch verification
+## Local release verification
 
-The working tree was verified on December 6, 2026, on arm64 macOS 27.2.1
-with Apple Swift 6.4.2.
+The release tree on `main` was verified on December 9, 2026, on arm64 macOS
+with Apple Swift 6.4.2:
 
 | Check | Local result |
 |---|---|
@@ -15,7 +13,7 @@ with Apple Swift 6.4.2.
 | Exit Node clear | Fixtures restored a missing physical default before either owned split and the scoped default. A foreign default survived cleanup. With repairs disabled, only owned routes were removed. |
 | IPv6 | Fixtures covered link-local-only interfaces, a usable non-link-local address, IPv4-only and dual-stack Exit Node peers, and missing peer data. Switching to an IPv4-only peer withdrew managed IPv6 routes and preserved physical default repair. |
 | Helper diagnostics and recovery | Fixtures parsed `link#` gateways with and without `G` and a `fe80::%utun1` gateway. Checks covered recovery flag expiry and early release, bounded single-line log text, and decoding status without a helper version. |
-| Build and signing | `bash install.sh --build-only` passed. `codesign --verify --strict` passed separately for the app and bundled helper. The app reported version 2.3.0. The generated `dist/` directory was removed. |
+| Build and signing | `bash install.sh --build-only` passed. `codesign --verify --strict` passed separately for `dist/Trayscale.app` and `dist/Trayscale.app/Contents/Resources/TrayscaleRouteHelper`. `Info.plist` reported version `2.4.0`. The generated `dist/` directory was removed. |
 | Repository audit | Zero Hangul syllables (U+AC00 through U+D7A3) across all 23 repository files. The C-locale-sorted SHA-256 manifest verified all 22 other files. |
 
 ## Earlier branch CI verification

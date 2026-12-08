@@ -290,8 +290,8 @@ plist_string CFBundleIdentifier "$BUNDLE_ID"
 plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
-plist_string CFBundleShortVersionString 2.3.0
-plist_string CFBundleVersion 2.3.0
+plist_string CFBundleShortVersionString 2.4.0
+plist_string CFBundleVersion 2.4.0
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
