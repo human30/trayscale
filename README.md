@@ -10,6 +10,12 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
+## What's new in 2.5.2
+
+- **Exit Nodes** — Check for conflicting IPv4 routes before selecting an exit. The helper resumes daemon queries after its three-second failure window. Rerun [the helper installer](docs/managed-exit-routing.md#install-and-enable) if you already use managed routing.
+- **Menu** — Press ⌘R while the menu is open to refresh status. Device details load when you open a submenu, and account lookups run independently of connection updates.
+- **Taildrop** — Confirm that the same device still belongs to your account before sending. Handle IPv6-only peers and back off if the daemon immediately returns an empty inbox.
+
 ## Install with Homebrew (Recommended)
 
 Make sure the open-source `tailscale` formula and daemon are installed and running, and grant your user operator permissions if you want Taildrop receive / settings controls without `sudo`:
@@ -100,7 +106,7 @@ Selected CLI and socket paths are recorded in the app bundle's `Info.plist`, and
 | `bash install.sh --local` | Build and run from project `dist/` without changing user login settings |
 | `bash install.sh --help` | Show all options |
 
-Updates compile and verify the new bundle in a staging directory before gracefully stopping and backing up the previous version (`Trayscale.backup.<timestamp>.<rand>`). If replacement fails, the previous app and LaunchAgent are restored automatically.
+Updates compile and sign the bundle in a temporary directory, then verify the staged copy on the destination volume before stopping and backing up the previous version (`Trayscale.backup.<timestamp>.<rand>`). If replacement or the launch request fails, the installer restores the previous app and LaunchAgent. Keep installed apps outside folders where synchronization software adds custom icons or changes files inside the signed bundle.
 
 ### Migrating from TailscaleTray
 
@@ -166,6 +172,7 @@ Open **Installation Info…** (or **Check Connection & Permissions…** when an 
 | `script/build_and_run.sh` | Local dev build/run wrapper delegating to `install.sh --local` |
 | `script/test.sh` | Shell syntax, mocked installers, Swift core/policy tests, and macOS helper self-test |
 | `tests/CoreTests.swift` | JSON, stream framing, pipe draining, timeout, cancellation, and shutdown tests |
+| `tests/MenuTests.swift` | Native AppKit menu actions, device grouping, IPv6-only targets, and unavailable daemon states |
 | `tests/install_test.py` | Mocked installer transaction, rollback, and option tests |
 | `tests/RoutePolicyTests.swift` | Route conflicts, network transitions, ownership, injected outcomes, and journal recovery |
 | `tests/route_helper_install_test.py` | Mocked privileged install/uninstall, config and path checks, rollback, and cleanup failures |

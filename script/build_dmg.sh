@@ -55,15 +55,26 @@ esac
 [ "$VERSION" = "$INSTALLER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != install.sh ($INSTALLER_VERSION)."
 [ "$VERSION" = "$HELPER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != TrayscaleRouteHelper.swift ($HELPER_VERSION)."
 BUNDLE_VERSION="${VERSION%%-*}"
-case "$BUNDLE_VERSION" in
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *) fail "CFBundleVersion must be numeric dotted X.Y.Z: $BUNDLE_VERSION" ;;
-esac
+[[ "$BUNDLE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "CFBundleVersion must be numeric dotted X.Y.Z: $BUNDLE_VERSION"
 
 cleanup() {
     [ -z "$WORK_DIR" ] || /bin/rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+
+# Some Apple Silicon Command Line Tools ship an arm-only compatibility
+# archive. Prefer a complete local Xcode for this build in that case,
+# without changing xcode-select or overriding an explicit DEVELOPER_DIR.
+CLT="/Library/Developer/CommandLineTools"
+XCODE="/Applications/Xcode.app/Contents/Developer"
+COMPAT="usr/lib/swift/macosx/libswiftCompatibilityPacks.a"
+if [ -z "${DEVELOPER_DIR:-}" ] && [ "$(/usr/bin/xcode-select -p)" = "$CLT" ] &&
+   [ -f "$CLT/$COMPAT" ] && ! /usr/bin/lipo "$CLT/$COMPAT" -verify_arch x86_64 &&
+   [ -f "$XCODE/Toolchains/XcodeDefault.xctoolchain/$COMPAT" ] &&
+   /usr/bin/lipo "$XCODE/Toolchains/XcodeDefault.xctoolchain/$COMPAT" -verify_arch x86_64; then
+    say "Using Xcode for Universal Swift compatibility libraries."
+    export DEVELOPER_DIR="$XCODE"
+fi
 
 SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)" || fail "macOS SDK not found."
 WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-dmg.XXXXXX")"
@@ -143,19 +154,19 @@ say "Signing app and helper (identity: $SIGN_IDENTITY)..."
 /bin/ln -s /Applications "$WORK_DIR/dmg-root/Applications"
 
 DMG_NAME="Trayscale-${VERSION}-universal.dmg"
-DMG_PATH="$OUT_DIR/$DMG_NAME"
-SHA_PATH="$OUT_DIR/${DMG_NAME}.sha256"
-/bin/rm -f "$DMG_PATH" "$SHA_PATH"
+DMG_PATH="$WORK_DIR/$DMG_NAME"
 
 say "Packaging $DMG_NAME..."
-/usr/bin/hdiutil create \
-    -volname "Trayscale ${VERSION}" \
-    -srcfolder "$WORK_DIR/dmg-root" \
-    -ov -format UDZO \
-    -imagekey zlib-level=9 \
-    "$DMG_PATH" >/dev/null
+if /usr/sbin/diskutil image create from --help 2>&1 | /usr/bin/grep -- '--volumeName' >/dev/null; then
+    /usr/sbin/diskutil image create from --volumeName "Trayscale ${VERSION}" --format UDZO \
+        "$WORK_DIR/dmg-root" "$DMG_PATH" >/dev/null
+else
+    /usr/bin/hdiutil create -volname "Trayscale ${VERSION}" -srcfolder "$WORK_DIR/dmg-root" \
+        -format UDZO -imagekey zlib-level=9 "$DMG_PATH" >/dev/null
+fi
 /usr/bin/hdiutil verify "$DMG_PATH" >/dev/null
 
-(cd "$OUT_DIR" && /usr/bin/shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
-say "Built: $DMG_PATH"
-say "SHA256: $(cat "$SHA_PATH")"
+(cd "$WORK_DIR" && /usr/bin/shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+/bin/mv -f "$DMG_PATH" "$DMG_PATH.sha256" "$OUT_DIR/"
+say "Built: $OUT_DIR/$DMG_NAME"
+say "SHA256: $(cat "$OUT_DIR/$DMG_NAME.sha256")"
