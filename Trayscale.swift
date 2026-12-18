@@ -914,7 +914,7 @@ private extension AppDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Install the Routing Helper Once"
-            alert.informativeText = "Run this command in Terminal with administrator permission. It installs a separate routing service for your user. Then choose Enable Managed Exit Routing in Trayscale. The Tailscale daemon remains the official upstream build."
+            alert.informativeText = "Review the bundled script (preferring an /Applications or Homebrew install) before running this command in Terminal with administrator permission. It installs a separate routing service for your user. Then enable it in Trayscale → Exit Node → Experimental Fix (Issue #1650). The Tailscale daemon remains the official upstream build."
             let commandField = NSTextField(wrappingLabelWithString: command)
             commandField.isSelectable = true
             commandField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -1304,7 +1304,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.1")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",

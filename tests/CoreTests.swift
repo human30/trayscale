@@ -189,8 +189,12 @@ struct CoreTests {
                "endpoint host extraction handles IPv4 and bracketed IPv6")
         expect(TailscaleNetworkHelpers.isPublicIP("132.145.88.53") && !TailscaleNetworkHelpers.isPublicIP("192.168.0.4")
                && !TailscaleNetworkHelpers.isPublicIP("100.100.20.0") && !TailscaleNetworkHelpers.isPublicIP("10.0.0.1")
-               && TailscaleNetworkHelpers.isPublicIP("2606:4700:4700::1111") && !TailscaleNetworkHelpers.isPublicIP("fd7a:115c:a1e0::1"),
-               "public IP classification excludes RFC1918, CGNAT, and ULA ranges")
+               && !TailscaleNetworkHelpers.isPublicIP("192.0.2.1") && !TailscaleNetworkHelpers.isPublicIP("198.18.0.1")
+               && !TailscaleNetworkHelpers.isPublicIP("198.51.100.1") && !TailscaleNetworkHelpers.isPublicIP("203.0.113.1")
+               && TailscaleNetworkHelpers.isPublicIP("2606:4700:4700::1111")
+               && !TailscaleNetworkHelpers.isPublicIP("fd7a:115c:a1e0::1")
+               && !TailscaleNetworkHelpers.isPublicIP("2001:db8::1"),
+               "public IP classification excludes RFC1918, CGNAT, ULA, benchmark, and documentation ranges")
         expect(TailscaleNetworkHelpers.isValidProfileID("7f7b") && !TailscaleNetworkHelpers.isValidProfileID("7f7b;id"),
                "profile ID validator rejects unsafe characters")
 
@@ -215,6 +219,22 @@ struct CoreTests {
         let curlTimeout = CommandResult(exitCode: 28, stdout: "", stderr: "timed out", timedOut: false, cancelled: false, outputTruncated: false)
         let normalErr = CommandResult(exitCode: 1, stdout: "", stderr: "err", timedOut: false, cancelled: false, outputTruncated: false)
         expect(curlTimeout.isTransientTimeout && !normalErr.isTransientTimeout, "curl exit code 28 is detected as transient timeout")
+
+        // Regression test for TailscaleBusWatcher semaphore signal accumulation across repeated stop() calls.
+        let busLock = NSLock()
+        var busAttempts = 0
+        let dummyClient = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: "/nonexistent"))
+        let busWatcher = TailscaleBusWatcher(client: dummyClient, beforeConnection: {
+            busLock.lock(); busAttempts += 1; busLock.unlock()
+            throw TailscaleClientError.configuration("missing socket fixture")
+        })
+        for _ in 0..<25 { busWatcher.stop() }
+        busWatcher.start()
+        Thread.sleep(forTimeInterval: 0.45)
+        busWatcher.stop()
+        busLock.lock(); let observedAttempts = busAttempts; busLock.unlock()
+        expect(observedAttempts >= 1 && observedAttempts <= 2,
+               "repeated stop() calls while stopped do not defeat TailscaleBusWatcher retry backoff (attempts=\(observedAttempts))")
 
         print("\n\(failures == 0 ? "All core checks passed." : "\(failures) checks failed.")")
         exit(failures == 0 ? 0 : 1)

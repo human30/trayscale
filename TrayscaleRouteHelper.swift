@@ -678,8 +678,8 @@ private final class MacRoutingAdapter {
     private func readAPI<T: Decodable>(_ path: String, as type: T.Type) throws -> T {
         try SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)
         let result = try command("/usr/bin/curl", ["--disable", "--noproxy", "*", "--silent", "--show-error", "--fail",
-            "--http1.1", "--unix-socket", configuration.tailscaleSocket, "--connect-timeout", "1", "--max-time", "1.5",
-            "http://local-tailscaled.sock" + path])
+            "--http1.1", "--unix-socket", configuration.tailscaleSocket, "--connect-timeout", "1", "--max-time", "2.5",
+            "http://local-tailscaled.sock" + path], timeout: 3.5)
         do { return try JSONDecoder().decode(type, from: Data(result.stdout.utf8)) }
         catch { throw HelperFailure.invalid("The daemon response is not supported; managed routes will be withdrawn.") }
     }
@@ -756,17 +756,18 @@ private final class MacRoutingAdapter {
 private final class RouteController {
     private static let recoveryWindowSeconds: TimeInterval = 45
     private static let stabilizationWindowSeconds: TimeInterval = 4
+    private static let daemonGraceSeconds: TimeInterval = 3
     private static let maxRepairsPerPath = 3
     private static let familyBackoffSeconds: TimeInterval = 15
 
     // All recovery state (`journal`, `recoveryUntil`, `stabilizeUntil`,
     // `rapidCheckUntil`, `wasActivelyManaging`, `lastPathKeys`, `repairCounts`,
-    // `familyBlockedUntil`) is confined exclusively to `queue`.
+    // `familyBlockedUntil`, `daemonFailureSince`) is confined exclusively to `queue`.
     private let queue = DispatchQueue(label: "local.trayscale.routing.controller", qos: .utility)
     private let lock = NSLock()
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.0")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.1")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
@@ -778,6 +779,7 @@ private final class RouteController {
     private var recoveryUntil: TimeInterval = 0
     private var stabilizeUntil: TimeInterval? = nil
     private var rapidCheckUntil: TimeInterval = 0
+    private var daemonFailureSince: TimeInterval? = nil
     private var wasActivelyManaging = false
     private var lastPathKeys: Set<String> = []
     private var failureBackoff: TimeInterval = 1
@@ -948,6 +950,20 @@ private final class RouteController {
         "\(path.family.rawValue)|\(path.interface)|\(path.gateway)"
     }
 
+    // Hold existing managed routes briefly when a daemon LocalAPI query fails
+    // transiently (timeout or event-generation race), ONLY while every owned
+    // split route's utun interface is still live in getifaddrs(). If the tunnel
+    // disappeared (tailscaled exited) or grace expires, fail open immediately.
+    static func shouldHoldOnDaemonFailure(enabled: Bool, ownedRoutes: [RouteSpec],
+                                          interfaces: [InterfaceAddress],
+                                          elapsed: TimeInterval, grace: TimeInterval) -> Bool {
+        guard enabled, elapsed >= 0, elapsed < grace else { return false }
+        let ownedTunnels = Set(ownedRoutes.filter(\.isSplit).map(\.interface))
+        guard !ownedTunnels.isEmpty else { return false }
+        let liveTunnels = Set(interfaces.filter { $0.up && $0.name.hasPrefix("utun") }.map(\.name))
+        return ownedTunnels.isSubset(of: liveTunnels)
+    }
+
     @discardableResult
     private func tick(cleanupOnly: Bool, budget: TimeInterval) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
@@ -957,8 +973,12 @@ private final class RouteController {
         var daemonError: String?
         let initialDaemonGen = currentDaemonEventGeneration()
         if !cleanupOnly {
-            do { daemon = try adapter.daemon(generation: currentDaemonEventGeneration) }
-            catch { daemonError = error.localizedDescription }
+            do {
+                daemon = try adapter.daemon(generation: currentDaemonEventGeneration)
+                daemonFailureSince = nil
+            } catch {
+                daemonError = error.localizedDescription
+            }
             if let daemonError, daemonError != lastDaemonError {
                 HelperLog.write("Daemon observation failed: \(daemonError)")
             }
@@ -966,6 +986,17 @@ private final class RouteController {
         }
         let nowWall = Date().timeIntervalSince1970
         let nowUptime = ProcessInfo.processInfo.systemUptime
+        if !cleanupOnly, daemon == nil, daemonError != nil {
+            if daemonFailureSince == nil { daemonFailureSince = nowUptime }
+            let elapsed = nowUptime - (daemonFailureSince ?? nowUptime)
+            if let liveInterfaces = try? interfaceAddresses(),
+               Self.shouldHoldOnDaemonFailure(enabled: state.0, ownedRoutes: journal.ownedRoutes,
+                                              interfaces: liveInterfaces, elapsed: elapsed,
+                                              grace: Self.daemonGraceSeconds) {
+                schedule(after: 0.4)
+                return false
+            }
+        }
         let activelyManagingNow = !cleanupOnly && daemon?.selected == true && daemon?.running == true && state.0
         if activelyManagingNow {
             if !wasActivelyManaging {
@@ -1015,7 +1046,7 @@ private final class RouteController {
                 journal.pendingAction = recovery.pendingAction
 
                 let inRecoveryWindow = loopNow < recoveryUntil
-                let shouldRepairBase = inRecoveryWindow || (cleanupOnly && journal.wasManaging && inRecoveryWindow)
+                let shouldRepairBase = inRecoveryWindow
                 var allowedRepairFamilies = Set<RouteFamily>()
                 var repairLimitIssues: [String] = []
                 if shouldRepairBase {
@@ -1590,6 +1621,18 @@ private func helperSelfTest() throws {
     guard try SecureFiles.info(temporary.path).st_mode & 0o777 == 0o755 else {
         throw HelperFailure.invalid("Socket directory is not traversable by the GUI user.")
     }
+    // Verify daemon transient failure grace holds only when owned utun is live and within grace.
+    let split = RouteSpec(family: .ipv4, prefix: "0.0.0.0/1", gateway: nil, interface: "utun4", scoped: false)
+    let liveTun = [InterfaceAddress(name: "utun4", family: .ipv4, address: "100.64.0.1", up: true)]
+    let downTun = [InterfaceAddress(name: "utun4", family: .ipv4, address: "100.64.0.1", up: false)]
+    guard RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: liveTun, elapsed: 0.5, grace: 3.0),
+          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: liveTun, elapsed: 3.0, grace: 3.0),
+          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: downTun, elapsed: 0.5, grace: 3.0),
+          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: [], elapsed: 0.5, grace: 3.0),
+          !RouteController.shouldHoldOnDaemonFailure(enabled: false, ownedRoutes: [split], interfaces: liveTun, elapsed: 0.5, grace: 3.0) else {
+        throw HelperFailure.invalid("Daemon transient failure grace check failed.")
+    }
+
     // Verify real macOS /var/run parent traversal (0775 root:daemon) succeeds for both socket locations.
     let socketDirectory = URL(fileURLWithPath: RouteHelperLocation.socketPath).deletingLastPathComponent().path
     try SecureFiles.trustedParents(of: socketDirectory)

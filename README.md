@@ -1,4 +1,4 @@
-# Trayscale 2.5.0
+# Trayscale 2.5.1
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -46,7 +46,15 @@ Because release DMGs are ad-hoc signed rather than Apple-notarized, macOS Gateke
 xattr -dr com.apple.quarantine /Applications/Trayscale.app
 ```
 
-You still need the open-source `tailscale` CLI and running `tailscaled` daemon (for example via Homebrew: `brew install tailscale && sudo brew services start tailscale && sudo tailscale set --operator=$USER`).
+You still need the open-source `tailscale` CLI and running `tailscaled` daemon exposing `/var/run/tailscaled.socket` (for example via Homebrew: `brew install tailscale && sudo brew services start tailscale && sudo tailscale set --operator=$USER`).
+
+To install the optional Managed Exit Routing helper from a DMG install:
+
+```bash
+sudo /bin/bash "/Applications/Trayscale.app/Contents/Resources/install_route_helper.sh" \
+  --uid "$(id -u)" \
+  --socket /var/run/tailscaled.socket
+```
 
 ## Install from Source (Alternative)
 

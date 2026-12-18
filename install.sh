@@ -300,8 +300,8 @@ plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
 if [ "$ICON_CREATED" -eq 1 ]; then plist_string CFBundleIconFile AppIcon; fi
-plist_string CFBundleShortVersionString 2.5.0
-plist_string CFBundleVersion 2.5.0
+plist_string CFBundleShortVersionString 2.5.1
+plist_string CFBundleVersion 2.5.1
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'

@@ -39,13 +39,25 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$(/usr/bin/uname -s)" = "Darwin" ] || fail "Building a macOS .dmg requires macOS."
+INSTALLER_VERSION="$(/usr/bin/awk '$1 == "plist_string" && $2 == "CFBundleShortVersionString" { print $3; exit }' "$ROOT_DIR/install.sh")"
+HELPER_VERSION="$(/usr/bin/sed -n 's/.*RouteHelperStatus(helperVersion: "\([^"]*\)").*/\1/p' "$ROOT_DIR/TrayscaleRouteHelper.swift" | /usr/bin/head -n 1)"
+[ -n "$INSTALLER_VERSION" ] || fail "Unable to read version from install.sh."
+[ -n "$HELPER_VERSION" ] || fail "Unable to read helperVersion from TrayscaleRouteHelper.swift."
 if [ -z "$VERSION" ]; then
-    VERSION="$(/usr/bin/awk '$1 == "plist_string" && $2 == "CFBundleShortVersionString" { print $3; exit }' "$ROOT_DIR/install.sh")"
+    VERSION="$INSTALLER_VERSION"
 fi
-[ -n "$VERSION" ] || fail "Unable to determine Trayscale version."
 VERSION="${VERSION#v}"
 case "$VERSION" in
     *[!0-9A-Za-z._-]*|'') fail "Invalid version string: $VERSION" ;;
+esac
+# Prevent releasing a DMG whose app version disagrees with the bundled helper
+# binary (which would permanently show "Helper Update Needed").
+[ "$VERSION" = "$INSTALLER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != install.sh ($INSTALLER_VERSION)."
+[ "$VERSION" = "$HELPER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != TrayscaleRouteHelper.swift ($HELPER_VERSION)."
+BUNDLE_VERSION="${VERSION%%-*}"
+case "$BUNDLE_VERSION" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) fail "CFBundleVersion must be numeric dotted X.Y.Z: $BUNDLE_VERSION" ;;
 esac
 
 cleanup() {
@@ -113,7 +125,7 @@ plist_string CFBundleName "Trayscale"
 plist_string CFBundleDisplayName "Trayscale"
 plist_string CFBundlePackageType "APPL"
 plist_string CFBundleShortVersionString "$VERSION"
-plist_string CFBundleVersion "$VERSION"
+plist_string CFBundleVersion "$BUNDLE_VERSION"
 plist_string LSMinimumSystemVersion "13.0"
 plist_string NSPrincipalClass "NSApplication"
 plist_string NSDownloadsFolderUsageDescription "Save files received via Taildrop to your Downloads folder."

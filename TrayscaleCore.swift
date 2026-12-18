@@ -443,7 +443,11 @@ enum TailscaleNetworkHelpers {
             if a == 100 && (b >= 64 && b <= 127) { return false } // CGNAT / Tailscale
             if a == 169 && b == 254 { return false } // link-local
             if a == 172 && (b >= 16 && b <= 31) { return false } // RFC1918
+            if a == 192 && b == 0 && bytes[2] == 2 { return false } // RFC5737 TEST-NET-1
             if a == 192 && b == 168 { return false } // RFC1918
+            if a == 198 && (b == 18 || b == 19) { return false } // RFC2544 benchmark
+            if a == 198 && b == 51 && bytes[2] == 100 { return false } // RFC5737 TEST-NET-2
+            if a == 203 && b == 0 && bytes[2] == 113 { return false } // RFC5737 TEST-NET-3
             if a >= 224 { return false } // multicast / reserved
             return true
         }
@@ -451,6 +455,8 @@ enum TailscaleNetworkHelpers {
             bytes.withUnsafeMutableBytes { inet_pton(AF_INET6, src, $0.baseAddress!) == 1 }
         }
         guard ok else { return false }
+        // Exclude RFC3849 IPv6 documentation prefix (2001:db8::/32).
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return false }
         // Only global unicast (2000::/3) is treated as public IPv6.
         return (bytes[0] & 0xe0) == 0x20
     }
@@ -1039,6 +1045,10 @@ final class TailscaleBusWatcher {
         set { lock.lock(); errorCallback = newValue; lock.unlock() }
     }
 
+    private func drainRetrySignals() {
+        while retry.wait(timeout: .now()) == .success {}
+    }
+
     func start() {
         lock.lock()
         guard stopped else { lock.unlock(); return }
@@ -1047,8 +1057,11 @@ final class TailscaleBusWatcher {
         let launch = !hasWorker
         if launch { hasWorker = true }
         lock.unlock()
-        if launch { queue.async { [weak self] in self?.runLoop() } }
-        retry.signal()
+        if launch {
+            queue.async { [weak self] in self?.runLoop() }
+        } else {
+            retry.signal()
+        }
     }
 
     func reconnect() {
@@ -1056,9 +1069,10 @@ final class TailscaleBusWatcher {
         guard !stopped else { lock.unlock(); return }
         generation += 1
         let current = token
+        let wake = hasWorker
         lock.unlock()
         current?.cancel()
-        retry.signal()
+        if wake { retry.signal() }
     }
 
     func stop() {
@@ -1066,9 +1080,10 @@ final class TailscaleBusWatcher {
         stopped = true
         generation += 1
         let current = token
+        let wake = hasWorker
         lock.unlock()
         current?.cancel()
-        retry.signal()
+        if wake { retry.signal() }
     }
 
     private func callbacks(for expectedGeneration: Int) -> (((IpnNotify) -> Void)?, ((String) -> Void)?)? {
@@ -1086,12 +1101,14 @@ final class TailscaleBusWatcher {
                 hasWorker = false
                 token = nil
                 lock.unlock()
+                drainRetrySignals()
                 return
             }
             let currentGeneration = generation
             let currentToken = CancellationToken()
             token = currentToken
             lock.unlock()
+            drainRetrySignals()
 
             do { try beforeConnection?() }
             catch {
