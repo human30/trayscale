@@ -46,13 +46,17 @@ private struct HelperConfiguration: Codable {
     }
 }
 
-private struct HelperJournal: Codable {
+private struct HelperJournal: Codable, Equatable {
     var version: Int = 1
     var enabled: Bool = false
     var ownedRoutes: [RouteSpec] = []
     var pendingAction: RouteAction?
     var wasManaging: Bool = false
     var recoveryUntilWall: TimeInterval? = nil
+
+    func mayRepairDefault(now: TimeInterval, until: TimeInterval) -> Bool {
+        now < until && (wasManaging || !ownedRoutes.isEmpty || pendingAction != nil)
+    }
 
     mutating func finishRecoveryIfSettled(deselected: Bool, stabilized: Bool, expired: Bool,
                                           paths: [PhysicalPath], observed: [ObservedRoute]) {
@@ -770,20 +774,45 @@ private final class MacRoutingAdapter {
     }
 }
 
+// One deadline covers status, preferences and retries. Only carry it over
+// when deliberately retaining live splits. An expired deadline must never
+// prevent the next independent observation of a recovered daemon.
+private struct DaemonRouteHold {
+    static let duration: TimeInterval = 3
+    private var holdingUntil: TimeInterval?
+
+    mutating func beginObservation(at start: TimeInterval) -> TimeInterval {
+        defer { holdingUntil = nil }
+        return holdingUntil ?? start + Self.duration
+    }
+
+    mutating func retryDelay(now: TimeInterval, deadline: TimeInterval, enabled: Bool,
+                             ownedRoutes: [RouteSpec], interfaces: [InterfaceAddress]) -> TimeInterval? {
+        let remaining = deadline - now
+        guard enabled, remaining > 0, remaining <= Self.duration else { return nil }
+        let ownedTunnels = Set(ownedRoutes.filter(\.isSplit).map(\.interface))
+        guard !ownedTunnels.isEmpty else { return nil }
+        let liveTunnels = Set(interfaces.filter { $0.up && $0.name.hasPrefix("utun") }.map(\.name))
+        guard ownedTunnels.isSubset(of: liveTunnels) else { return nil }
+        holdingUntil = deadline
+        return min(0.4, remaining)
+    }
+}
+
 private final class RouteController {
     private static let recoveryWindowSeconds: TimeInterval = 45
     private static let stabilizationWindowSeconds: TimeInterval = 4
-    private static let daemonGraceSeconds: TimeInterval = 3
     private static let maxRepairsPerPath = 3
     private static let familyBackoffSeconds: TimeInterval = 15
 
     // All recovery state (`journal`, `recoveryUntil`, `stabilizeUntil`,
     // `rapidCheckUntil`, `wasActivelyManaging`, `lastPathKeys`, `repairCounts`,
-    // `familyBlockedUntil`, `daemonFailureSince`) is confined exclusively to `queue`.
+    // `familyBlockedUntil`, `daemonHold`) is confined exclusively to `queue`.
     private let queue = DispatchQueue(label: "local.trayscale.routing.controller", qos: .utility)
     private let lock = NSLock()
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
+    private var savedJournal: HelperJournal?
     private var publicStatus = RouteHelperStatus(helperVersion: "2.5.1")
     private var desiredEnabled: Bool
     private var selectedExit = false
@@ -796,7 +825,7 @@ private final class RouteController {
     private var recoveryUntil: TimeInterval = 0
     private var stabilizeUntil: TimeInterval? = nil
     private var rapidCheckUntil: TimeInterval = 0
-    private var daemonFailureSince: TimeInterval? = nil
+    private var daemonHold = DaemonRouteHold()
     private var wasActivelyManaging = false
     private var lastPathKeys: Set<String> = []
     private var failureBackoff: TimeInterval = 1
@@ -811,6 +840,7 @@ private final class RouteController {
             guard journal.version == 1, journal.ownedRoutes.count <= 16 else {
                 throw HelperFailure.invalid("Unrecognized route journal; refusing automatic changes.")
             }
+            savedJournal = journal
         } else { journal = HelperJournal() }
         desiredEnabled = journal.enabled
         publicStatus.enabled = journal.enabled
@@ -840,6 +870,14 @@ private final class RouteController {
 
     func snapshot() -> RouteHelperStatus { lock.lock(); defer { lock.unlock() }; return publicStatus }
 
+    // A status poll or unrelated network notification should not atomically
+    // rewrite an unchanged journal. Never cache an unsuccessful write.
+    private func saveJournal() throws {
+        guard savedJournal != journal else { return }
+        try SecureFiles.save(journal)
+        savedJournal = journal
+    }
+
     func currentDaemonEventGeneration() -> UInt64 {
         lock.lock(); defer { lock.unlock() }; return daemonEventGeneration
     }
@@ -861,7 +899,7 @@ private final class RouteController {
                 self.stabilizeUntil = nil
                 self.journal.wasManaging = true
                 self.journal.recoveryUntilWall = Date().timeIntervalSince1970 + Self.recoveryWindowSeconds
-                try? SecureFiles.save(self.journal)
+                try? self.saveJournal()
             }
         }
         schedule()
@@ -967,20 +1005,6 @@ private final class RouteController {
         "\(path.family.rawValue)|\(path.interface)|\(path.gateway)"
     }
 
-    // Hold existing managed routes briefly when a daemon LocalAPI query fails
-    // transiently (timeout or event-generation race), ONLY while every owned
-    // split route's utun interface is still live in getifaddrs(). If the tunnel
-    // disappeared (tailscaled exited) or grace expires, fail open immediately.
-    static func shouldHoldOnDaemonFailure(enabled: Bool, ownedRoutes: [RouteSpec],
-                                          interfaces: [InterfaceAddress],
-                                          elapsed: TimeInterval, grace: TimeInterval) -> Bool {
-        guard enabled, elapsed >= 0, elapsed < grace else { return false }
-        let ownedTunnels = Set(ownedRoutes.filter(\.isSplit).map(\.interface))
-        guard !ownedTunnels.isEmpty else { return false }
-        let liveTunnels = Set(interfaces.filter { $0.up && $0.name.hasPrefix("utun") }.map(\.name))
-        return ownedTunnels.isSubset(of: liveTunnels)
-    }
-
     @discardableResult
     private func tick(cleanupOnly: Bool, budget: TimeInterval) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
@@ -990,11 +1014,9 @@ private final class RouteController {
         var daemonError: String?
         let initialDaemonGen = currentDaemonEventGeneration()
         if !cleanupOnly {
-            // While a failure episode is open, cut retries off at the grace deadline.
-            let graceDeadline = daemonFailureSince.map { $0 + Self.daemonGraceSeconds }
+            let graceDeadline = daemonHold.beginObservation(at: started)
             do {
                 daemon = try adapter.daemon(generation: currentDaemonEventGeneration, deadline: graceDeadline)
-                daemonFailureSince = nil
             } catch {
                 daemonError = error.localizedDescription
             }
@@ -1002,22 +1024,15 @@ private final class RouteController {
                 HelperLog.write("Daemon observation failed: \(daemonError)")
             }
             lastDaemonError = daemonError
-        }
-        let nowWall = Date().timeIntervalSince1970
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-        if !cleanupOnly, daemon == nil, daemonError != nil {
-            // Count the grace window from when the failing observation began, not
-            // from when its (up to 2.5 s) query timed out.
-            if daemonFailureSince == nil { daemonFailureSince = started }
-            let elapsed = nowUptime - (daemonFailureSince ?? nowUptime)
-            if let liveInterfaces = try? interfaceAddresses(),
-               Self.shouldHoldOnDaemonFailure(enabled: state.0, ownedRoutes: journal.ownedRoutes,
-                                              interfaces: liveInterfaces, elapsed: elapsed,
-                                              grace: Self.daemonGraceSeconds) {
-                schedule(after: 0.4)
+            if daemonError != nil, let liveInterfaces = try? interfaceAddresses(),
+               let delay = daemonHold.retryDelay(now: ProcessInfo.processInfo.systemUptime, deadline: graceDeadline,
+                                                enabled: state.0, ownedRoutes: journal.ownedRoutes, interfaces: liveInterfaces) {
+                schedule(after: delay)
                 return false
             }
         }
+        let nowWall = Date().timeIntervalSince1970
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let activelyManagingNow = !cleanupOnly && daemon?.selected == true && daemon?.running == true && state.0
         if activelyManagingNow {
             if !wasActivelyManaging {
@@ -1067,7 +1082,7 @@ private final class RouteController {
                 journal.pendingAction = recovery.pendingAction
 
                 let inRecoveryWindow = loopNow < recoveryUntil
-                let shouldRepairBase = inRecoveryWindow
+                let shouldRepairBase = journal.mayRepairDefault(now: loopNow, until: recoveryUntil)
                 var allowedRepairFamilies = Set<RouteFamily>()
                 var repairLimitIssues: [String] = []
                 if shouldRepairBase {
@@ -1112,7 +1127,7 @@ private final class RouteController {
                         if !journal.wasManaging { stabilizeUntil = nil }
                     }
                 }
-                try SecureFiles.save(journal)
+                try saveJournal()
 
                 guard let action = plan.actions.first else {
                     if cleanupOnly {
@@ -1127,14 +1142,11 @@ private final class RouteController {
                     let dnsAdvisory = DNSObserver.advisory(daemon: daemon, tailscaleDefaultObserved: tailscaleDNS)
                     let physicalIPv6Observed: Bool? = paths.contains { $0.family == .ipv6 }
                     let ipv6Conflict = plan.conflictedFamilies.contains(.ipv6)
-                    let ready = !plan.conflictedFamilies.contains(.ipv4) && state.0
-                        && daemon?.running == true && daemon?.selected == false
-                        && tunnel != nil && paths.contains { $0.family == .ipv4 }
                     let phase: String
                     let message: String
                     if let daemonError {
                         phase = "waiting"; message = daemonError
-                    } else if ready {
+                    } else if plan.readyForSelection {
                         phase = "ready"; message = "Ready to manage Exit Node routes."
                     } else if plan.effectiveFamilies.contains(.ipv4) {
                         // Preserve protocol v1 wire semantics: only report "active"
@@ -1186,7 +1198,7 @@ private final class RouteController {
                 // Write-ahead intent lets a restarted helper reconcile a crash
                 // after route(8) succeeds but before its journal is updated.
                 journal.pendingAction = action
-                try SecureFiles.save(journal)
+                try saveJournal()
                 let outcome = try adapter.apply(action, observed: observed)
                 if action.kind == .add && !action.managedOwnership && (outcome == .added || outcome == .failed) {
                     let key = "\(action.route.family.rawValue)|\(action.route.interface)|\(action.route.gateway ?? "")"
@@ -1196,7 +1208,7 @@ private final class RouteController {
                     action: action, outcome: outcome)
                 journal.ownedRoutes = recorded.ownedRoutes
                 journal.pendingAction = recorded.pendingAction
-                try SecureFiles.save(journal)
+                try saveJournal()
                 if recorded.needsObservation {
                     if action.route.family == .ipv6 && !cleanupOnly {
                         // Back off IPv6 independently (including IPv6 repairs) so repeated
@@ -1616,7 +1628,8 @@ private func helperSelfTest() throws {
     journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: [])
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with a missing default.") }
     journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: parsed)
-    guard !journal.wasManaging && journal.recoveryUntilWall == nil else {
+    guard !journal.wasManaging && journal.recoveryUntilWall == nil,
+          !journal.mayRepairDefault(now: 5, until: 45) else {
         throw HelperFailure.invalid("Stabilized observed defaults did not finish recovery.")
     }
     journal.wasManaging = true
@@ -1630,6 +1643,11 @@ private func helperSelfTest() throws {
     // Verify v2.4 <-> v2.5 backward compatibility of RouteHelperStatus.
     let v24JSON = Data(#"{"protocolVersion":1,"enabled":true,"phase":"partial","message":"legacy","ipv4Active":true,"ipv6Active":false,"updatedAt":123}"#.utf8)
     let decodedV24 = try JSONDecoder().decode(RouteHelperStatus.self, from: v24JSON)
+    guard !decodedV24.observedSinceReconcile(previousUpdate: 123, now: 124),
+          !decodedV24.observedSinceReconcile(previousUpdate: 120, now: 130),
+          decodedV24.observedSinceReconcile(previousUpdate: 120, now: 124) else {
+        throw HelperFailure.invalid("Stale preflight snapshot was accepted.")
+    }
     guard decodedV24.helperVersion == nil && decodedV24.physicalIPv6Observed == nil && decodedV24.tailscaleDefaultResolverObserved == nil else {
         throw HelperFailure.invalid("v2.4 helper status failed to decode cleanly.")
     }
@@ -1646,15 +1664,24 @@ private func helperSelfTest() throws {
     let split = RouteSpec(family: .ipv4, prefix: "0.0.0.0/1", gateway: nil, interface: "utun4", scoped: false)
     let liveTun = [InterfaceAddress(name: "utun4", family: .ipv4, address: "100.64.0.1", up: true)]
     let downTun = [InterfaceAddress(name: "utun4", family: .ipv4, address: "100.64.0.1", up: false)]
-    guard RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: liveTun, elapsed: 0.5, grace: 3.0),
-          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: liveTun, elapsed: 3.0, grace: 3.0),
-          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: downTun, elapsed: 0.5, grace: 3.0),
-          !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: [], elapsed: 0.5, grace: 3.0),
-          !RouteController.shouldHoldOnDaemonFailure(enabled: false, ownedRoutes: [split], interfaces: liveTun, elapsed: 0.5, grace: 3.0) else {
+    var hold = DaemonRouteHold()
+    let deadline = hold.beginObservation(at: 100)
+    guard deadline == 103,
+          hold.retryDelay(now: 102.5, deadline: deadline, enabled: true, ownedRoutes: [split], interfaces: liveTun) == 0.4,
+          hold.beginObservation(at: 102.9) == deadline,
+          hold.retryDelay(now: 102.95, deadline: deadline, enabled: true, ownedRoutes: [split], interfaces: liveTun) == deadline - 102.95,
+          hold.beginObservation(at: 103) == deadline,
+          hold.retryDelay(now: 103, deadline: deadline, enabled: true, ownedRoutes: [split], interfaces: liveTun) == nil,
+          hold.beginObservation(at: 104) == 107,
+          hold.retryDelay(now: 104.5, deadline: 107, enabled: true, ownedRoutes: [split], interfaces: downTun) == nil,
+          hold.retryDelay(now: 104.5, deadline: 107, enabled: true, ownedRoutes: [split], interfaces: []) == nil,
+          hold.retryDelay(now: 104.5, deadline: 107, enabled: false, ownedRoutes: [split], interfaces: liveTun) == nil,
+          hold.retryDelay(now: 104.5, deadline: 107, enabled: true, ownedRoutes: [], interfaces: liveTun) == nil,
+          hold.beginObservation(at: 108) == 111 else {
         throw HelperFailure.invalid("Daemon transient failure grace check failed.")
     }
     // Queries inside a grace window are cut short at its deadline so the hold
-    // stays close to daemonGraceSeconds instead of grace + a full query timeout.
+    // stays close to the intended duration instead of grace + a full timeout.
     guard MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: nil) == MacRoutingAdapter.daemonQueryMaxSeconds,
           MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 110) == MacRoutingAdapter.daemonQueryMaxSeconds,
           MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 101) == 1,

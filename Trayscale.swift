@@ -186,24 +186,27 @@ private enum ManagedRoutingOperations {
     static func prepareSelection(cancellation: CancellationToken) throws -> RouteHelperStatus {
         let helper = RouteHelperClient()
         let deadline = ProcessInfo.processInfo.systemUptime + 6
-        var action = RouteHelperAction.reconcile
+        var previousUpdate: TimeInterval?
         while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
-            let response = try helper.request(action, timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            let response = try helper.request(previousUpdate == nil ? .reconcile : .status,
+                                              timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
             guard response.ok, let status = response.status else {
                 throw RouteHelperClientError.notPrepared(response.error ?? "The routing helper could not prepare this connection.")
-            }
-            if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
-                throw RouteHelperClientError.notPrepared(status.message)
             }
             guard status.enabled else {
                 throw RouteHelperClientError.notPrepared("Enable Managed Exit Routing before selecting an Exit Node.")
             }
-            let age = Date().timeIntervalSince1970 - status.updatedAt
-            if age >= -1, age <= 5, ["ready", "active", "partial"].contains(status.phase) {
-                return status
+            if let previousUpdate {
+                if status.observedSinceReconcile(previousUpdate: previousUpdate, now: Date().timeIntervalSince1970) {
+                    if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
+                        throw RouteHelperClientError.notPrepared(status.message)
+                    }
+                    if ["ready", "active", "partial"].contains(status.phase) { return status }
+                }
+            } else {
+                previousUpdate = status.updatedAt
             }
-            action = .status
             Thread.sleep(forTimeInterval: 0.2)
         }
         throw RouteHelperClientError.notPrepared("Managed routing is not ready yet. Check its status and try again after it identifies the physical connection and Tailscale interface.")
@@ -1511,12 +1514,12 @@ private extension AppDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Result { () -> (CommandResult, RouteHelperResponse?, String?) in
                 if routing == .selectExitNode {
-                    _ = try ManagedRoutingOperations.prepareSelection(cancellation: token)
                     // Revalidate live daemon preferences right before submitting selection.
                     let livePrefs = try currentClient.preferences()
                     if livePrefs.advertisesExitNode {
                         throw RouteHelperClientError.notPrepared("Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
                     }
+                    _ = try ManagedRoutingOperations.prepareSelection(cancellation: token)
                 }
                 // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
                 let result = currentClient.runCLI(args, timeout: 30, cancellation: token)

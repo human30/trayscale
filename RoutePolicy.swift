@@ -180,6 +180,7 @@ struct RoutePolicyInput {
 
 struct RoutePlan {
     let phase: RoutePhase
+    let readyForSelection: Bool
     // Execute ONLY the first action, then take another complete snapshot and
     // replan. No action may rely on an earlier action merely having been planned.
     let actions: [RouteAction]
@@ -240,7 +241,11 @@ enum RoutePolicy {
             else if paths[.ipv4] == nil { issues.append("Waiting for a current physical IPv4 gateway; stale gateways will not be restored.") }
         }
 
-        let allowedRepairs = input.repairFamilies ?? (input.repairPhysicalDefault ? Set(RouteFamily.allCases) : [])
+        let allowedRepairs = input.repairPhysicalDefault
+            ? (input.repairFamilies ?? Set(RouteFamily.allCases)) : []
+        let preflight = input.enabled && input.daemonRunning && !input.exitNodeSelected
+            && !input.blockedFamilies.contains(.ipv4) && tun != nil && paths[.ipv4] != nil
+        var readyForSelection = false
 
         func usableOccupants(_ route: RouteSpec) -> [RouteSpec] {
             existing.filter { $0.slot == route.slot }
@@ -285,7 +290,10 @@ enum RoutePolicy {
 
             let scopedDefaults: [RouteSpec]
             let splits: [RouteSpec]
-            if canPrepareFamily, let path = paths[family], let tunnel = tun {
+            // Look for conflicts before allowing a selection. These prospective
+            // routes must never become desired, borrowed or effective while idle.
+            let checkingSelection = preflight && family == .ipv4
+            if canPrepareFamily || checkingSelection, let path = paths[family], let tunnel = tun {
                 scopedDefaults = [path.defaultRoute(scoped: true)]
                 splits = family.splitPrefixes.map {
                     RouteSpec(family: family, prefix: $0, gateway: nil, interface: tunnel, scoped: false)
@@ -294,7 +302,8 @@ enum RoutePolicy {
                 scopedDefaults = []
                 splits = []
             }
-            let desired = unique(scopedDefaults + splits)
+            let prospective = unique(scopedDefaults + splits)
+            let desired = canPrepareFamily ? prospective : []
             let desiredSet = Set(desired)
             let repairs: [RouteSpec]
             if allowedRepairs.contains(family), !input.blockedFamilies.contains(family), let path = paths[family] {
@@ -303,14 +312,20 @@ enum RoutePolicy {
                 repairs = []
             }
             let requiredNormalDefault: [RouteSpec]
-            if canPrepareFamily, let path = paths[family] {
+            if canPrepareFamily || checkingSelection, let path = paths[family] {
                 requiredNormalDefault = [path.defaultRoute(scoped: false)]
             } else {
                 requiredNormalDefault = []
             }
 
-            let conflictTargets = unique(desired + repairs + requiredNormalDefault).filter { hasForeignConflict($0) }
+            let conflictTargets = unique(prospective + repairs + requiredNormalDefault).filter { hasForeignConflict($0) }
             let isConflicted = !conflictTargets.isEmpty
+            if checkingSelection && !isConflicted {
+                readyForSelection = requiredNormalDefault.allSatisfy { usableObserved.contains($0) }
+                if !readyForSelection {
+                    issues.insert("Waiting for a usable physical IPv4 default before Exit Node selection.", at: 0)
+                }
+            }
             for target in conflictTargets {
                 if tunnelDefaultOccupies(target), let tunnel = tun {
                     conflictMessages.append(
@@ -436,7 +451,8 @@ enum RoutePolicy {
             phase = .degraded
         }
 
-        return RoutePlan(phase: phase, actions: actions, retainedOwnership: retained,
+        return RoutePlan(phase: phase, readyForSelection: readyForSelection && actions.isEmpty,
+                         actions: actions, retainedOwnership: retained,
                          borrowedRoutes: borrowed, desiredRoutes: allDesired,
                          effectiveFamilies: effective, conflictedFamilies: conflictedFamilies,
                          physicalFamilies: physicalFamilies, issues: issues)

@@ -29,6 +29,13 @@ struct RouteHelperStatus: Codable {
     var tailscaleDefaultResolverObserved: Bool? = nil
     var dnsAdvisory: String? = nil
     var updatedAt: TimeInterval = Date().timeIntervalSince1970
+
+    // A reconcile reply acknowledges the request with the *previous* snapshot.
+    // Accept a subsequent observation only, even if the old one was recent.
+    func observedSinceReconcile(previousUpdate: TimeInterval, now: TimeInterval) -> Bool {
+        let age = now - updatedAt
+        return updatedAt != previousUpdate && age >= -1 && age <= 5
+    }
 }
 
 struct RouteHelperResponse: Codable {
