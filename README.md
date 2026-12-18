@@ -1,4 +1,4 @@
-# Trayscale 2.5.1
+# Trayscale 2.5.2
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 

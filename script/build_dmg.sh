@@ -103,8 +103,8 @@ say "Creating Universal binaries (arm64 + x86_64)..."
 /usr/bin/lipo -archs "$CONTENTS/Resources/TrayscaleRouteHelper" | /usr/bin/grep -q 'arm64' || fail "Helper missing arm64 slice."
 /usr/bin/lipo -archs "$CONTENTS/Resources/TrayscaleRouteHelper" | /usr/bin/grep -q 'x86_64' || fail "Helper missing x86_64 slice."
 
-/bin/cp "$ROOT_DIR/script/install_route_helper.sh" "$CONTENTS/Resources/install_route_helper.sh"
-/bin/cp "$ROOT_DIR/script/uninstall_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
+/bin/cp -X "$ROOT_DIR/script/install_route_helper.sh" "$CONTENTS/Resources/install_route_helper.sh"
+/bin/cp -X "$ROOT_DIR/script/uninstall_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
 /bin/chmod 755 "$CONTENTS/MacOS/Trayscale" "$CONTENTS/Resources/TrayscaleRouteHelper" \
     "$CONTENTS/Resources/install_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
 

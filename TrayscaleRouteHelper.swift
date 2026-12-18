@@ -817,7 +817,7 @@ private final class RouteController {
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
     private var savedJournal: HelperJournal?
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.1")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.2")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false

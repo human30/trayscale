@@ -263,8 +263,9 @@ if [ "$MODE" = "install" ] && [ -e "$AGENT_PATH" ]; then
     HAD_AGENT=1
 fi
 
-STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
-STAGED_APP="$STAGE_DIR/$APP_NAME.app"
+# Build in the private temporary directory. Finder extensions can add
+# resource forks to new directories under Documents before codesign runs.
+STAGED_APP="$WORK_DIR/$APP_NAME.app"
 CONTENTS="$STAGED_APP/Contents"
 /bin/mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
@@ -282,8 +283,8 @@ say 'Building optional routing helper (packaged only; no administrator changes).
     "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
     "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/TrayscaleRouteHelper.swift" \
     -o "$CONTENTS/Resources/TrayscaleRouteHelper"
-/bin/cp "$ROOT_DIR/script/install_route_helper.sh" "$CONTENTS/Resources/install_route_helper.sh"
-/bin/cp "$ROOT_DIR/script/uninstall_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
+/bin/cat "$ROOT_DIR/script/install_route_helper.sh" > "$CONTENTS/Resources/install_route_helper.sh"
+/bin/cat "$ROOT_DIR/script/uninstall_route_helper.sh" > "$CONTENTS/Resources/uninstall_route_helper.sh"
 /bin/chmod 755 "$CONTENTS/Resources" "$CONTENTS/Resources/TrayscaleRouteHelper" \
     "$CONTENTS/Resources/install_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
 /usr/bin/codesign --force --sign - "$CONTENTS/Resources/TrayscaleRouteHelper"
@@ -307,8 +308,8 @@ plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
 if [ "$ICON_CREATED" -eq 1 ]; then plist_string CFBundleIconFile AppIcon; fi
-plist_string CFBundleShortVersionString 2.5.1
-plist_string CFBundleVersion 2.5.1
+plist_string CFBundleShortVersionString 2.5.2
+plist_string CFBundleVersion 2.5.2
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
@@ -319,6 +320,11 @@ plist_string TSSocketPath "$SOCKET_PATH"
 /bin/chmod 755 "$STAGED_APP" "$CONTENTS" "$CONTENTS/MacOS" "$CONTENTS/MacOS/$APP_NAME"
 /bin/chmod 644 "$INFO_PLIST"
 /usr/bin/codesign --force --sign - "$STAGED_APP"
+# Stage on the destination volume for an atomic final rename. Verify the
+# actual staged copy, including when TMPDIR is on a different volume.
+STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
+/bin/mv "$STAGED_APP" "$STAGE_DIR/$APP_NAME.app"
+STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 /usr/bin/codesign --verify --strict --verbose=1 "$STAGED_APP"
 
 WRITE_AGENT=0
