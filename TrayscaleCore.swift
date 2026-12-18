@@ -16,18 +16,22 @@ struct RuntimeConfiguration {
         let environment = ProcessInfo.processInfo.environment
         let bundle = Bundle.main
         let candidates = ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+        func executable(_ path: String) -> Bool {
+            var info = stat()
+            return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                && FileManager.default.isExecutableFile(atPath: path)
+        }
         let binary = environment["TRAYSCALE_TAILSCALE_BINARY"]
             ?? environment["TT_TAILSCALE_BINARY"]
             ?? (bundle.object(forInfoDictionaryKey: "TSTailscaleBinary") as? String)
-            ?? candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+            ?? candidates.first(where: executable)
             ?? "/opt/homebrew/bin/tailscale"
         let socket = environment["TRAYSCALE_TAILSCALE_SOCKET"]
             ?? environment["TT_TAILSCALE_SOCKET"]
             ?? (bundle.object(forInfoDictionaryKey: "TSSocketPath") as? String)
             ?? "/var/run/tailscaled.socket"
 
-        guard binary.hasPrefix("/"), !binary.contains("\0"),
-              FileManager.default.isExecutableFile(atPath: binary) else {
+        guard binary.hasPrefix("/"), !binary.contains("\0"), executable(binary) else {
             throw TailscaleClientError.configuration("Configured Tailscale CLI executable could not be found. Please check your installation settings.")
         }
         // The socket need not exist yet: starting tailscaled later must recover.
@@ -84,10 +88,12 @@ func isCancellationError(_ error: Error) -> Bool {
 
 // MARK: - Bounded, cancellable subprocess execution
 
-final class CancellationToken {
+// State is protected by lock. Callbacks only signal their command's semaphore
+// and are dispatched outside the lock so cancellation is reentrant.
+final class CancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var callbacks: [UUID: () -> Void] = [:]
+    private var callbacks: [UUID: @Sendable () -> Void] = [:]
 
     func cancel() {
         lock.lock()
@@ -105,7 +111,7 @@ final class CancellationToken {
         return cancelled
     }
 
-    fileprivate func register(_ callback: @escaping () -> Void) -> UUID {
+    fileprivate func register(_ callback: @escaping @Sendable () -> Void) -> UUID {
         let identifier = UUID()
         lock.lock()
         let callNow = cancelled
@@ -227,7 +233,9 @@ private final class PipeCollector {
     }
 }
 
-final class ProcessExecutor {
+// The registry and shutdown gate share one lock. A run owns its process,
+// collectors and cancellation token independently of all other commands.
+final class ProcessExecutor: @unchecked Sendable {
     static let shared = ProcessExecutor()
     private let environment: [String: String]?
 
@@ -408,7 +416,7 @@ final class ProcessExecutor {
 
 enum TailscaleNetworkHelpers {
     static func isValidIP(_ value: String) -> Bool {
-        guard !value.isEmpty, value.utf8.count <= 64,
+        guard !value.isEmpty, value.utf8.count <= 64, !value.utf8.contains(0),
               value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
         var storage = [UInt8](repeating: 0, count: 16)
         let af = value.contains(":") ? AF_INET6 : AF_INET
@@ -420,18 +428,26 @@ enum TailscaleNetworkHelpers {
     static func extractHost(from endpoint: String) -> String? {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        func validPort(_ suffix: Substring) -> Bool {
+            guard suffix.first == ":" else { return false }
+            let digits = suffix.dropFirst()
+            return digits.utf8.allSatisfy { (48...57).contains($0) } && UInt16(digits) != nil
+        }
         if trimmed.hasPrefix("[") {
             guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            let suffix = trimmed[trimmed.index(after: close)...]
+            guard suffix.isEmpty || validPort(suffix) else { return nil }
             let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
-            return isValidIP(host) ? host : nil
+            return host.contains(":") && isValidIP(host) ? host : nil
         }
         if isValidIP(trimmed) { return trimmed }
-        guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+        guard let colon = trimmed.firstIndex(of: ":"), validPort(trimmed[colon...]) else { return nil }
         let host = String(trimmed[..<colon])
         return isValidIP(host) ? host : nil
     }
 
     static func isPublicIP(_ ip: String) -> Bool {
+        guard !ip.utf8.contains(0) else { return false }
         var bytes = [UInt8](repeating: 0, count: 16)
         if !ip.contains(":") {
             let ok = ip.withCString { src in
@@ -475,7 +491,7 @@ enum TailscaleNetworkHelpers {
     }
 
     static func isValidProfileID(_ value: String) -> Bool {
-        !value.isEmpty && value.utf8.count <= 32 && value.utf8.allSatisfy {
+        !value.isEmpty && !value.hasPrefix("-") && value.utf8.count <= 32 && value.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
         }
     }
@@ -550,7 +566,7 @@ struct PeerInfo: Decodable {
         }
         return hostName
     }
-    var primaryAddress: String { ipv4Address ?? tailscaleIPs?.first ?? displayName }
+    var primaryAddress: String? { ipv4Address ?? ipv6Address }
     var ipv4Address: String? { tailscaleIPs?.first { !$0.contains(":") && TailscaleNetworkHelpers.isValidIP($0) } }
     var ipv6Address: String? { tailscaleIPs?.first { $0.contains(":") && TailscaleNetworkHelpers.isValidIP($0) } }
     var magicDNSName: String? {
@@ -571,7 +587,8 @@ struct PeerInfo: Decodable {
         return nil
     }
     var connectionSummary: String {
-        let osPrefix = (os?.isEmpty == false) ? "\(os!) · " : ""
+        let osPrefix = os.map { $0.isEmpty ? "" : "\($0) · " } ?? ""
+        if online == false { return "\(osPrefix)Offline" }
         if let cur = curAddr, !cur.isEmpty { return "\(osPrefix)Direct (\(cur))" }
         if online == true {
             if let r = relay, !r.isEmpty { return "\(osPrefix)DERP (\(r))" }
@@ -591,12 +608,25 @@ struct PeerInfo: Decodable {
         return !["ios", "android", "tvos", "watchos"].contains(lowered)
     }
     var sshTarget: String? {
-        if let dns = magicDNSName, dns.utf8.allSatisfy({
+        if let dns = magicDNSName, !dns.hasPrefix("-"), dns.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 46
         }) {
             return dns
         }
-        return ipv4Address
+        return primaryAddress
+    }
+    var sshURL: URL? {
+        guard isSSHCapable, let host = sshTarget else { return nil }
+        var components = URLComponents()
+        components.scheme = "ssh"
+        components.host = host.contains(":") ? "[\(host)]" : host
+        return components.url
+    }
+    var transferTarget: TransferTarget? {
+        primaryAddress.map { TransferTarget(name: displayName, address: $0, peerID: id) }
+    }
+    var sendUnavailableReason: String? {
+        taildropUnavailableReason ?? (primaryAddress == nil ? "No usable Tailscale address." : nil)
     }
     var exitNodeLabel: String {
         if let country = location?.country, let city = location?.city {
@@ -622,6 +652,21 @@ struct PeerInfo: Decodable {
     }
 }
 
+struct TransferTarget {
+    let name: String
+    let address: String
+    let peerID: String?
+
+    var cliDestination: String {
+        address.contains(":") ? "[\(address)]:" : "\(address):"
+    }
+
+    func matches(_ peer: PeerInfo) -> Bool {
+        guard peer.primaryAddress == address, peerID == peer.id else { return false }
+        return peerID?.isEmpty == false || name == peer.displayName
+    }
+}
+
 struct TailnetInfo: Decodable {
     let name: String?
     let magicDNSSuffix: String?
@@ -641,6 +686,44 @@ struct TailscaleStatus: Decodable {
     enum CodingKeys: String, CodingKey {
         case backendState = "BackendState", selfNode = "Self", peer = "Peer", authURL = "AuthURL"
         case health = "Health", magicDNSSuffix = "MagicDNSSuffix", currentTailnet = "CurrentTailnet"
+    }
+
+    func containsRecipient(_ target: TransferTarget) -> Bool {
+        guard backendState == "Running", let owner = selfNode?.userID, owner != 0 else { return false }
+        return peer?.values.contains {
+            $0.userID == owner && target.matches($0) && $0.sendUnavailableReason == nil
+        } == true
+    }
+}
+
+// Accessed on the menu's main thread. An event or a completed command can
+// invalidate a running status read. Keep all completion handlers for the one
+// follow-up read, without polling for the worker to become available.
+struct StatusRefreshQueue {
+    private(set) var inFlight = false
+    private var invalidated = false
+    private var completions: [() -> Void] = []
+
+    mutating func begin(completion: (() -> Void)? = nil) -> Bool {
+        if let completion { completions.append(completion) }
+        if inFlight {
+            if completion != nil { invalidated = true }
+            return false
+        }
+        inFlight = true
+        invalidated = false
+        return true
+    }
+
+    mutating func invalidate() {
+        if inFlight { invalidated = true }
+    }
+
+    mutating func finish() -> [() -> Void]? {
+        inFlight = false
+        guard !invalidated else { return nil }
+        defer { completions.removeAll() }
+        return completions
     }
 }
 
@@ -779,7 +862,7 @@ struct ReceiveSummary: Equatable {
 
 // MARK: - CLI and Unix-socket LocalAPI
 
-final class TailscaleClient {
+final class TailscaleClient: Sendable {
     let configuration: RuntimeConfiguration
     private let executor: ProcessExecutor
     private let statusMarker = "\n__TRAYSCALE_HTTP_STATUS__:"
@@ -796,8 +879,8 @@ final class TailscaleClient {
                      timeout: timeout, cancellation: cancellation)
     }
 
-    func status() throws -> TailscaleStatus {
-        let result = runCLI(["status", "--json"], timeout: 8)
+    func status(cancellation: CancellationToken? = nil) throws -> TailscaleStatus {
+        let result = runCLI(["status", "--json"], timeout: 8, cancellation: cancellation)
         if result.cancelled { throw TailscaleClientError.cancelled }
         guard result.succeeded else { throw TailscaleClientError.commandFailed(result) }
         guard !result.outputTruncated else {
@@ -850,7 +933,8 @@ final class TailscaleClient {
             if result.cancelled { return (nil, "Cancelled") }
             guard result.succeeded else { return (nil, result.failureMessage) }
             let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard TailscaleNetworkHelpers.isValidIP(trimmed) else { return (nil, "Invalid IP response") }
+            guard !result.outputTruncated, TailscaleNetworkHelpers.isValidIP(trimmed),
+                  trimmed.contains(":") == (flag == "-6") else { return (nil, "Invalid IP response") }
             return (trimmed, nil)
         }
         let (v4, v4Err) = probe(flag: "-4", url: "https://api.ipify.org")
@@ -926,6 +1010,8 @@ final class BusStreamDecoder {
     private var error: String?
     private var eventCount = 0
     private let maximumLine = 1_048_576
+    private let maximumHeader = 32_768
+    private var scannedLineBytes = 0
 
     init(cancellation: CancellationToken, eventHandler: @escaping (IpnNotify) -> Void) {
         self.cancellation = cancellation
@@ -953,7 +1039,11 @@ final class BusStreamDecoder {
                 let delimiter = pending.range(of: Data("\r\n\r\n".utf8))
                     ?? pending.range(of: Data("\n\n".utf8))
                 guard let end = delimiter else {
-                    if pending.count > 32_768 { error = "LocalAPI response headers are too large." }
+                    if pending.count > maximumHeader { error = "LocalAPI response headers are too large." }
+                    return []
+                }
+                guard end.upperBound - pending.startIndex <= maximumHeader else {
+                    error = "LocalAPI response headers are too large."
                     return []
                 }
                 let header = String(decoding: pending[..<end.lowerBound], as: UTF8.self)
@@ -974,13 +1064,16 @@ final class BusStreamDecoder {
             }
         }
         var events: [IpnNotify] = []
-        while let newline = pending.firstIndex(of: 10) {
-            let line = pending.subdata(in: pending.startIndex..<newline)
-            pending.removeSubrange(pending.startIndex...newline)
-            if line.count > maximumLine {
+        // Search only newly arrived bytes. Avoid copying the entire unread tail
+        // for every event in a batch or rescanning a fragmented large event.
+        while let newline = pending.dropFirst(scannedLineBytes).firstIndex(of: 10) {
+            if newline - pending.startIndex > maximumLine {
                 error = "LocalAPI event exceeded the size limit."
                 return events
             }
+            let line = pending[..<newline]
+            pending.removeFirst(newline - pending.startIndex + 1)
+            scannedLineBytes = 0
             if line.allSatisfy({ $0 == 13 || $0 == 32 || $0 == 9 }) { continue }
             do {
                 events.append(try JSONDecoder().decode(IpnNotify.self, from: line))
@@ -990,6 +1083,7 @@ final class BusStreamDecoder {
                 return events
             }
         }
+        scannedLineBytes = pending.count
         if pending.count > maximumLine {
             error = "Incomplete LocalAPI event exceeded the size limit."
         }
@@ -1021,7 +1115,7 @@ final class TailscaleBusWatcher {
     private let beforeConnection: (() throws -> Void)?
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "local.trayscale.bus", qos: .utility)
-    private let retry = DispatchSemaphore(value: 0)
+    private var retry = DispatchSemaphore(value: 0)
     private var stopped = true
     private var hasWorker = false
     private var generation = 0
@@ -1045,22 +1139,19 @@ final class TailscaleBusWatcher {
         set { lock.lock(); errorCallback = newValue; lock.unlock() }
     }
 
-    private func drainRetrySignals() {
-        while retry.wait(timeout: .now()) == .success {}
-    }
-
     func start() {
         lock.lock()
         guard stopped else { lock.unlock(); return }
         stopped = false
         generation += 1
         let launch = !hasWorker
+        let signal = retry
         if launch { hasWorker = true }
         lock.unlock()
         if launch {
             queue.async { [weak self] in self?.runLoop() }
         } else {
-            retry.signal()
+            signal.signal()
         }
     }
 
@@ -1069,21 +1160,22 @@ final class TailscaleBusWatcher {
         guard !stopped else { lock.unlock(); return }
         generation += 1
         let current = token
-        let wake = hasWorker
+        let signal = retry
         lock.unlock()
         current?.cancel()
-        if wake { retry.signal() }
+        signal.signal()
     }
 
     func stop() {
         lock.lock()
+        guard !stopped else { lock.unlock(); return }
         stopped = true
         generation += 1
         let current = token
-        let wake = hasWorker
+        let signal = retry
         lock.unlock()
         current?.cancel()
-        if wake { retry.signal() }
+        signal.signal()
     }
 
     private func callbacks(for expectedGeneration: Int) -> (((IpnNotify) -> Void)?, ((String) -> Void)?)? {
@@ -1101,19 +1193,25 @@ final class TailscaleBusWatcher {
                 hasWorker = false
                 token = nil
                 lock.unlock()
-                drainRetrySignals()
                 return
             }
             let currentGeneration = generation
             let currentToken = CancellationToken()
             token = currentToken
+            // Give each connection its own wakeup. Draining a shared semaphore
+            // here could lose a stop/reconnect arriving just after the unlock.
+            let wake = DispatchSemaphore(value: 0)
+            retry = wake
             lock.unlock()
-            drainRetrySignals()
 
             do { try beforeConnection?() }
             catch {
-                callbacks(for: currentGeneration)?.1?(error.localizedDescription)
-                _ = retry.wait(timeout: .now() + backoff)
+                guard let callbacks = callbacks(for: currentGeneration) else {
+                    backoff = 1
+                    continue
+                }
+                callbacks.1?(error.localizedDescription)
+                _ = wake.wait(timeout: .now() + backoff)
                 backoff = min(backoff * 2, 15)
                 continue
             }
@@ -1142,8 +1240,9 @@ final class TailscaleBusWatcher {
                 ? "Tailscale status stream closed. Reconnecting."
                 : result.failureMessage)
             callbacks.1?(message)
-            _ = retry.wait(timeout: .now() + backoff)
-            backoff = outcome.sawEvents ? 1 : min(backoff * 2, 15)
+            if outcome.sawEvents { backoff = 1 }
+            _ = wake.wait(timeout: .now() + backoff)
+            backoff = min(backoff * 2, 15)
         }
     }
 }

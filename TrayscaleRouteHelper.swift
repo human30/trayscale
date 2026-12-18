@@ -54,6 +54,10 @@ private struct HelperJournal: Codable, Equatable {
     var wasManaging: Bool = false
     var recoveryUntilWall: TimeInterval? = nil
 
+    var isIdle: Bool {
+        !enabled && ownedRoutes.isEmpty && pendingAction == nil && !wasManaging
+    }
+
     func mayRepairDefault(now: TimeInterval, until: TimeInterval) -> Bool {
         now < until && (wasManaging || !ownedRoutes.isEmpty || pendingAction != nil)
     }
@@ -886,7 +890,9 @@ private final class RouteController {
     // select->clear completes inside the reconciliation debounce window.
     // All recovery/journal mutations are confined to `queue`.
     func noteDaemonEvent(_ event: IpnNotify) {
+        guard event.state != nil || event.prefs != nil || event.errMessage != nil else { return }
         lock.lock()
+        guard desiredEnabled && !stopping else { lock.unlock(); return }
         daemonEventGeneration &+= 1
         let armRecovery = desiredEnabled && event.prefs?.hasExitNode == true
         lock.unlock()
@@ -906,7 +912,8 @@ private final class RouteController {
     }
 
     func noteDaemonStreamError() {
-        lock.lock(); daemonEventGeneration &+= 1; lock.unlock()
+        // A failed watcher has no new state. Invalidating a concurrent
+        // observation here could repeatedly interrupt fail-open teardown.
         schedule(after: 1)
     }
 
@@ -1010,6 +1017,20 @@ private final class RouteController {
         let started = ProcessInfo.processInfo.systemUptime
         let state = enabledState()
         journal.enabled = state.0
+        // With no recovery work left, an installed but disabled helper needs
+        // neither LocalAPI subprocesses nor a kernel route dump. Keep the
+        // version and status heartbeat available to the menu app.
+        if !cleanupOnly, journal.isIdle, !wasActivelyManaging {
+            daemonHold = DaemonRouteHold()
+            var problem: String?
+            do { try saveJournal() }
+            catch { problem = error.localizedDescription; schedule(after: 5) }
+            guard enabledState().1 == state.1 else { return false }
+            publish(phase: problem == nil ? "disabled" : "error", message: problem ?? "Managed routing is disabled.",
+                    daemon: nil, tunnel: nil, paths: [], families: [], physicalIPv6Observed: nil, ipv6Conflict: nil,
+                    tailscaleDefaultResolverObserved: nil, dnsAdvisory: nil)
+            return problem == nil
+        }
         var daemon: DaemonObservation?
         var daemonError: String?
         let initialDaemonGen = currentDaemonEventGeneration()
@@ -1636,6 +1657,12 @@ private func helperSelfTest() throws {
     journal.enabled = false
     journal.finishRecoveryIfSettled(deselected: false, stabilized: false, expired: true, paths: [path], observed: [])
     guard !journal.wasManaging else { throw HelperFailure.invalid("Disabled recovery did not expire.") }
+    guard journal.isIdle else { throw HelperFailure.invalid("Settled disabled helper is not idle.") }
+    journal.ownedRoutes = [path.defaultRoute(scoped: true)]
+    guard !journal.isIdle else { throw HelperFailure.invalid("Disabled helper skipped route cleanup.") }
+    journal.ownedRoutes = []
+    journal.pendingAction = RouteAction(kind: .add, route: path.defaultRoute(scoped: true), reason: "fixture")
+    guard !journal.isIdle else { throw HelperFailure.invalid("Disabled helper skipped a pending journal action.") }
 
     guard HelperLog.singleLine("a\r\nb\t\u{1b}\u{2028}x", limit: 7) == "a  b   " else {
         throw HelperFailure.invalid("Log bounds or single-line sanitization failed.")
@@ -1748,7 +1775,10 @@ private struct TrayscaleRouteHelperMain {
             let server = HelperServer(uid: configuration.allowedUID, controller: controller)
             try server.start()
             let observer = NetworkObserver()
-            observer.changed = { controller.schedule() }
+            observer.changed = {
+                let status = controller.snapshot()
+                if status.enabled || status.phase != "disabled" { controller.schedule() }
+            }
             observer.start()
             let client = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: configuration.tailscaleSocket), executor: adapter.executor)
             let watcher = TailscaleBusWatcher(client: client, executor: adapter.executor,

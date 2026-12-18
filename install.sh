@@ -60,10 +60,16 @@ need_value() {
     [ "$#" -ge 2 ] && [ -n "$2" ] || fail "Please provide a value after $1."
 }
 absolute_path() { case "$1" in /*) ;; *) fail "Please provide an absolute path: $1" ;; esac; }
+socket_fits() {
+    # Darwin sockaddr_un.sun_path has 104 bytes, including the NUL terminator.
+    local LC_ALL=C
+    [ "${#1}" -lt 104 ]
+}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --tailscale) need_value "$@"; CLI_OVERRIDE="$2"; absolute_path "$2"; shift 2 ;;
-        --socket) need_value "$@"; SOCKET_OVERRIDE="$2"; absolute_path "$2"; shift 2 ;;
+        --socket) need_value "$@"; SOCKET_OVERRIDE="$2"; absolute_path "$2"
+            socket_fits "$2" || fail "Socket path must be shorter than 104 bytes."; shift 2 ;;
         --app-dir) need_value "$@"; APP_PARENT="$2"; absolute_path "$2"; APP_DIR_SET=1; shift 2 ;;
         --no-launch) DO_LAUNCH=0; shift ;;
         --login) [ "$LOGIN_MODE" != "disable" ] || fail "--login and --no-login cannot be used together."; LOGIN_MODE="enable"; shift ;;
@@ -179,7 +185,7 @@ WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-check.XXXXXX")"
 CLI_PATH="$CLI_OVERRIDE"
 if [ -z "$CLI_PATH" ]; then
     for candidate in /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; do
-        if [ -x "$candidate" ]; then CLI_PATH="$candidate"; break; fi
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then CLI_PATH="$candidate"; break; fi
     done
 fi
 if [ -z "$CLI_PATH" ]; then
@@ -200,8 +206,8 @@ while [ -L "$resolved_cli" ]; do
     case "$link_target" in /*) resolved_cli="$link_target" ;; *) resolved_cli="$(dirname "$resolved_cli")/$link_target" ;; esac
 done
 case "$resolved_cli" in *.app/*) fail "Official GUI Tailscale app binary is not supported. Specify the open-source tailscale CLI and tailscaled Unix socket." ;; esac
-if [ "$MODE" != "build" ]; then
-    [ -x "$CLI_PATH" ] || fail "CLI is not executable: $CLI_PATH"
+if [ "$MODE" != "build" ] || [ -e "$CLI_PATH" ]; then
+    [ -f "$CLI_PATH" ] && [ -x "$CLI_PATH" ] || fail "CLI must be an executable file: $CLI_PATH"
 fi
 
 SOCKET_PATH="$SOCKET_OVERRIDE"
@@ -210,6 +216,7 @@ if [ "$MODE" != "build" ]; then
     if [ -n "$SOCKET_OVERRIDE" ]; then candidates=("$SOCKET_OVERRIDE"); fi
     SOCKET_PATH=""
     for candidate in "${candidates[@]}"; do
+        socket_fits "$candidate" || continue
         [ -S "$candidate" ] || continue
         if /usr/bin/curl --disable --silent --show-error --fail --noproxy '*' --connect-timeout 2 --max-time 5 \
             --unix-socket "$candidate" http://local-tailscaled.sock/localapi/v0/status \
@@ -368,6 +375,9 @@ elif [ "$MODE" = "install" ] && [ "$LOGIN_MODE" = "disable" ] && [ "$HAD_AGENT" 
     AGENT_CHANGED=1
     /bin/rm -f "$AGENT_PATH"
 fi
+if [ "$DO_LAUNCH" -eq 1 ]; then
+    /usr/bin/open -g "$APP_PATH" || fail "Failed to launch the new bundle: $APP_PATH"
+fi
 TX_ACTIVE=0
 say "Installed: $APP_PATH"
 say "Optional routing helper setup: $APP_PATH/Contents/Resources/install_route_helper.sh (requires explicit administrator invocation)."
@@ -378,6 +388,5 @@ elif [ "$LOGIN_MODE" = "disable" ]; then
     say 'Login auto-start disabled for this app.'
 fi
 if [ "$DO_LAUNCH" -eq 1 ]; then
-    /usr/bin/open -g "$APP_PATH" || fail "Installed successfully, but failed to launch. Open it manually in Finder: $APP_PATH"
     say 'Launched app. Check the menu bar for connection status.'
 fi

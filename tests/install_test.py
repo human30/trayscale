@@ -318,6 +318,29 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.calls("open"), [["-g", str(self.app)]])
         self.assertFalse(self.agent.exists())
 
+    def test_launch_failure_rolls_back_existing_app_and_agent(self):
+        self.existing_app()
+        self.existing_agent()
+        old_plist = self.agent.read_bytes()
+        result = self.invoke(env={"MOCK_FAIL_OPEN": "1", "MOCK_AGENT_LOADED": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.app / "Contents/MacOS/Trayscale").read_text(), "old-binary")
+        self.assertEqual(self.agent.read_bytes(), old_plist)
+        self.assertTrue(any(args[0] == "bootstrap" for args in self.calls("launchctl")))
+        self.assertNotIn("Installed:", result.stdout)
+
+    def test_cli_directory_is_rejected_before_replacement(self):
+        result = self.invoke("--tailscale", str(self.native), "--no-launch")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.app.exists())
+        self.assertEqual(self.calls("osascript"), [])
+
+    def test_socket_length_is_measured_in_bytes_even_in_build_mode(self):
+        result = self.invoke("--build-only", "--socket", "/" + "é" * 52, base=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.project / "dist/Trayscale.app").exists())
+        self.assertEqual(self.calls("osascript"), [])
+
     def test_build_only_skips_daemon_and_launch(self):
         missing_cli = self.root / "not-installed/tailscale"
         missing_socket = self.root / "not-installed/tailscaled.sock"
