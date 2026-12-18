@@ -36,6 +36,18 @@ Common Homebrew commands:
 - Upgrade to a new release: `brew upgrade trayscale && brew services restart trayscale`
 - Stop background service: `brew services stop trayscale`
 
+## Install from Universal DMG (GitHub Releases)
+
+Download `Trayscale-<version>-universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/human30/trayscale/releases), open it, and drag **Trayscale.app** into **Applications**.
+
+Because release DMGs are ad-hoc signed rather than Apple-notarized, macOS Gatekeeper may warn on first launch after a browser download. If blocked, clear the quarantine attribute once:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Trayscale.app
+```
+
+You still need the open-source `tailscale` CLI and running `tailscaled` daemon (for example via Homebrew: `brew install tailscale && sudo brew services start tailscale && sudo tailscale set --operator=$USER`).
+
 ## Install from Source (Alternative)
 
 ```bash

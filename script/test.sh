@@ -8,6 +8,7 @@ MODE="${1:-all}"
 case "$MODE" in all|--portable) ;; *) printf '%s\n' 'Usage: bash script/test.sh [--portable]' >&2; exit 2 ;; esac
 bash -n "$ROOT_DIR/install.sh"
 bash -n "$ROOT_DIR/script/build_and_run.sh"
+bash -n "$ROOT_DIR/script/build_dmg.sh"
 bash -n "$ROOT_DIR/script/test.sh"
 bash -n "$ROOT_DIR/script/install_route_helper.sh"
 bash -n "$ROOT_DIR/script/uninstall_route_helper.sh"

@@ -1,0 +1,71 @@
+name: Release macOS Universal DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach DMG to (e.g. v2.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trayscale-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-dmg:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "Tag must start with v followed by a version number: $TAG" >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Run full test suite and checksum verification
+        run: |
+          bash script/test.sh
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Build Universal (arm64 + x86_64) DMG
+        run: bash script/build_dmg.sh --version "${{ steps.meta.outputs.version }}" --out-dir dist
+
+      - name: Upload DMG and checksum to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          DMG="dist/Trayscale-${VERSION}-universal.dmg"
+          SHA="${DMG}.sha256"
+          test -f "$DMG"
+          test -f "$SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SHA" \
+              --title "Trayscale ${TAG}" \
+              --generate-notes \
+              --notes "Universal macOS DMG (Apple Silicon + Intel, macOS 13+). Because release DMGs are ad-hoc signed rather than Apple-notarized, run \`xattr -dr com.apple.quarantine /Applications/Trayscale.app\` after dragging to Applications if macOS Gatekeeper blocks the first launch."
+          fi
