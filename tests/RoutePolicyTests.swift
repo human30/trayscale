@@ -75,6 +75,7 @@ struct RoutePolicyTests {
 
     static func main() throws {
         testInitialActivationAndIdempotence()
+        testSelectionPreflight()
         testDualStackAndIPv4Only()
         testIPv4OnlyExitNode()
         testBorrowedRoutes()
@@ -99,6 +100,35 @@ struct RoutePolicyTests {
         testUnusableSlotBlocksBorrowAndOwnership()
         print("\n\(failures == 0 ? "All route policy checks passed." : "\(failures) route policy checks failed.")")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func testSelectionPreflight() {
+        var idle = Harness()
+        idle.selected = false
+        idle.repair = false
+        let clean = idle.plan()
+        expect(clean.readyForSelection && clean.actions.isEmpty && clean.desiredRoutes.isEmpty && clean.effectiveFamilies.isEmpty,
+               "preflight never requests route changes before selection")
+        idle.routes = []
+        idle.repairFamilies = [.ipv4]
+        expect(!idle.plan().readyForSelection && idle.plan().actions.isEmpty,
+               "missing physical default blocks selection and a family filter cannot authorize repair")
+        let physical = lan.defaultRoute(scoped: false)
+        let other = PhysicalPath(family: .ipv4, gateway: "192.0.2.99", interface: "en0")
+        for foreign in [halves(.ipv4, "utun7")[0], other.defaultRoute(scoped: true), other.defaultRoute(scoped: false)] {
+            idle.routes = foreign.isDefault && !foreign.scoped ? [foreign] : [physical, foreign]
+            let plan = idle.plan()
+            expect(plan.phase == .conflict && plan.conflictedFamilies == [.ipv4] && plan.actions.isEmpty,
+                   "preflight detects a foreign IPv4 \(foreign.prefix) without mutating it (scoped=\(foreign.scoped))")
+        }
+        idle.routes = [physical]
+        idle.unusable = [halves()[1]]
+        expect(idle.plan().phase == .conflict, "preflight rejects a blocked IPv4 split slot")
+        idle.unusable = [halves(.ipv6)[1]]
+        expect(idle.plan().readyForSelection, "an IPv6 conflict does not block IPv4 selection")
+        idle.enabled = false
+        idle.unusable = [halves()[1]]
+        expect(idle.plan().phase == .disabled, "preflight stays dormant when routing is disabled")
     }
 
     static func testInitialActivationAndIdempotence() {

@@ -60,10 +60,16 @@ need_value() {
     [ "$#" -ge 2 ] && [ -n "$2" ] || fail "Please provide a value after $1."
 }
 absolute_path() { case "$1" in /*) ;; *) fail "Please provide an absolute path: $1" ;; esac; }
+socket_fits() {
+    # Darwin sockaddr_un.sun_path has 104 bytes, including the NUL terminator.
+    local LC_ALL=C
+    [ "${#1}" -lt 104 ]
+}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --tailscale) need_value "$@"; CLI_OVERRIDE="$2"; absolute_path "$2"; shift 2 ;;
-        --socket) need_value "$@"; SOCKET_OVERRIDE="$2"; absolute_path "$2"; shift 2 ;;
+        --socket) need_value "$@"; SOCKET_OVERRIDE="$2"; absolute_path "$2"
+            socket_fits "$2" || fail "Socket path must be shorter than 104 bytes."; shift 2 ;;
         --app-dir) need_value "$@"; APP_PARENT="$2"; absolute_path "$2"; APP_DIR_SET=1; shift 2 ;;
         --no-launch) DO_LAUNCH=0; shift ;;
         --login) [ "$LOGIN_MODE" != "disable" ] || fail "--login and --no-login cannot be used together."; LOGIN_MODE="enable"; shift ;;
@@ -179,7 +185,7 @@ WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-check.XXXXXX")"
 CLI_PATH="$CLI_OVERRIDE"
 if [ -z "$CLI_PATH" ]; then
     for candidate in /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; do
-        if [ -x "$candidate" ]; then CLI_PATH="$candidate"; break; fi
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then CLI_PATH="$candidate"; break; fi
     done
 fi
 if [ -z "$CLI_PATH" ]; then
@@ -200,8 +206,8 @@ while [ -L "$resolved_cli" ]; do
     case "$link_target" in /*) resolved_cli="$link_target" ;; *) resolved_cli="$(dirname "$resolved_cli")/$link_target" ;; esac
 done
 case "$resolved_cli" in *.app/*) fail "Official GUI Tailscale app binary is not supported. Specify the open-source tailscale CLI and tailscaled Unix socket." ;; esac
-if [ "$MODE" != "build" ]; then
-    [ -x "$CLI_PATH" ] || fail "CLI is not executable: $CLI_PATH"
+if [ "$MODE" != "build" ] || [ -e "$CLI_PATH" ]; then
+    [ -f "$CLI_PATH" ] && [ -x "$CLI_PATH" ] || fail "CLI must be an executable file: $CLI_PATH"
 fi
 
 SOCKET_PATH="$SOCKET_OVERRIDE"
@@ -210,6 +216,7 @@ if [ "$MODE" != "build" ]; then
     if [ -n "$SOCKET_OVERRIDE" ]; then candidates=("$SOCKET_OVERRIDE"); fi
     SOCKET_PATH=""
     for candidate in "${candidates[@]}"; do
+        socket_fits "$candidate" || continue
         [ -S "$candidate" ] || continue
         if /usr/bin/curl --disable --silent --show-error --fail --noproxy '*' --connect-timeout 2 --max-time 5 \
             --unix-socket "$candidate" http://local-tailscaled.sock/localapi/v0/status \
@@ -256,8 +263,9 @@ if [ "$MODE" = "install" ] && [ -e "$AGENT_PATH" ]; then
     HAD_AGENT=1
 fi
 
-STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
-STAGED_APP="$STAGE_DIR/$APP_NAME.app"
+# Build in the private temporary directory. Finder extensions can add
+# resource forks to new directories under Documents before codesign runs.
+STAGED_APP="$WORK_DIR/$APP_NAME.app"
 CONTENTS="$STAGED_APP/Contents"
 /bin/mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
@@ -275,8 +283,8 @@ say 'Building optional routing helper (packaged only; no administrator changes).
     "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
     "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/TrayscaleRouteHelper.swift" \
     -o "$CONTENTS/Resources/TrayscaleRouteHelper"
-/bin/cp "$ROOT_DIR/script/install_route_helper.sh" "$CONTENTS/Resources/install_route_helper.sh"
-/bin/cp "$ROOT_DIR/script/uninstall_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
+/bin/cat "$ROOT_DIR/script/install_route_helper.sh" > "$CONTENTS/Resources/install_route_helper.sh"
+/bin/cat "$ROOT_DIR/script/uninstall_route_helper.sh" > "$CONTENTS/Resources/uninstall_route_helper.sh"
 /bin/chmod 755 "$CONTENTS/Resources" "$CONTENTS/Resources/TrayscaleRouteHelper" \
     "$CONTENTS/Resources/install_route_helper.sh" "$CONTENTS/Resources/uninstall_route_helper.sh"
 /usr/bin/codesign --force --sign - "$CONTENTS/Resources/TrayscaleRouteHelper"
@@ -300,8 +308,8 @@ plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
 if [ "$ICON_CREATED" -eq 1 ]; then plist_string CFBundleIconFile AppIcon; fi
-plist_string CFBundleShortVersionString 2.5.1
-plist_string CFBundleVersion 2.5.1
+plist_string CFBundleShortVersionString 2.5.2
+plist_string CFBundleVersion 2.5.2
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
@@ -312,6 +320,11 @@ plist_string TSSocketPath "$SOCKET_PATH"
 /bin/chmod 755 "$STAGED_APP" "$CONTENTS" "$CONTENTS/MacOS" "$CONTENTS/MacOS/$APP_NAME"
 /bin/chmod 644 "$INFO_PLIST"
 /usr/bin/codesign --force --sign - "$STAGED_APP"
+# Stage on the destination volume for an atomic final rename. Verify the
+# actual staged copy, including when TMPDIR is on a different volume.
+STAGE_DIR="$(/usr/bin/mktemp -d "$APP_PARENT/.trayscale-stage.XXXXXX")"
+/bin/mv "$STAGED_APP" "$STAGE_DIR/$APP_NAME.app"
+STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 /usr/bin/codesign --verify --strict --verbose=1 "$STAGED_APP"
 
 WRITE_AGENT=0
@@ -368,6 +381,9 @@ elif [ "$MODE" = "install" ] && [ "$LOGIN_MODE" = "disable" ] && [ "$HAD_AGENT" 
     AGENT_CHANGED=1
     /bin/rm -f "$AGENT_PATH"
 fi
+if [ "$DO_LAUNCH" -eq 1 ]; then
+    /usr/bin/open -g "$APP_PATH" || fail "Failed to launch the new bundle: $APP_PATH"
+fi
 TX_ACTIVE=0
 say "Installed: $APP_PATH"
 say "Optional routing helper setup: $APP_PATH/Contents/Resources/install_route_helper.sh (requires explicit administrator invocation)."
@@ -378,6 +394,5 @@ elif [ "$LOGIN_MODE" = "disable" ]; then
     say 'Login auto-start disabled for this app.'
 fi
 if [ "$DO_LAUNCH" -eq 1 ]; then
-    /usr/bin/open -g "$APP_PATH" || fail "Installed successfully, but failed to launch. Open it manually in Finder: $APP_PATH"
     say 'Launched app. Check the menu bar for connection status.'
 fi

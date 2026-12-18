@@ -1,3 +1,17 @@
+# Trayscale v2.5.2 validation
+
+Verified on an Apple Silicon Mac running macOS 27.3 with the open-source Tailscale CLI 1.106.7. All addresses and device identifiers are omitted.
+
+- Local tests include real AppKit menu construction with fixture data, coalesced status updates, peer identity checks, bounded event parsing, route preflight and recovery, and rollback of a rejected launch request.
+- The signed 2.5.2 routing helper upgraded in place with its existing configuration. With managed routing initially disabled, enabling it reached ready without adding routes.
+- Two online Linux Exit Nodes responded to Tailscale ping. Selection and switching each installed two marked IPv4 splits and a scoped default. The external IPv4 address changed on both transitions. The helper reported partial coverage with no physical IPv6 path.
+- Clearing the selection removed all three marked IPv4 routes. The physical default, external IPv4 address, original daemon preferences and disabled helper state were verified after cleanup.
+- The Swift client read live status, preferences, profiles and the empty inbox. Helper IPC, repeated IPN stream reconnects and a LocalAPI ping returned successfully.
+
+No physical dual-stack handover, sleep/wake or real peer-to-peer file delivery is claimed. A simulated deadline exercises the hung-daemon policy without suspending the system daemon.
+
+---
+
 # Trayscale v2.5.0 validation
 
 This release hardens opt-in **Managed Exit Routing** with per-family IPv4/IPv6 conflict isolation, native Darwin `sysctl(NET_RT_DUMP2)` RIB observation, pre-delete reobservation, IOKit sleep/wake handling, read-only DNS advisories, mutual-exclusion Exit Node UI guards, and real-Mac `/private/var/run` (`0775 root:daemon`) runtime path handling.

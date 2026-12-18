@@ -64,11 +64,20 @@ struct CoreTests {
         let status = try JSONDecoder().decode(TailscaleStatus.self, from: Data(statusJSON.utf8))
         expect(status.selfNode?.userID == 123, "Self uses the same peer model")
         expect(status.peer?["p"]?.displayName == "remote", "DNS display name is decoded")
+        let receiver = TransferTarget(name: "remote", address: "fd7a:115c:a1e0::1", peerID: nil)
+        expect(status.containsRecipient(receiver) && receiver.cliDestination == "[fd7a:115c:a1e0::1]:",
+               "IPv6 Taildrop addresses are validated and bracketed")
+        expect(!status.containsRecipient(TransferTarget(name: "remote", address: receiver.address, peerID: "old-id")),
+               "a stale device identity cannot reuse the same recipient IP")
         expect(status.peer?["p"]?.taildropUnavailableReason == nil,
                "offline peers remain eligible for a real reachability attempt")
         let unsupported = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"HostName":"x","TaildropTarget":7}"#.utf8))
         expect(unsupported.taildropUnavailableReason != nil, "unsupported target is unavailable")
         let older = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"HostName":"x"}"#.utf8))
+        expect(older.transferTarget == nil && older.sendUnavailableReason != nil,
+               "missing IP does not fall back to an ambiguous host name")
+        let ssh6 = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"TailscaleIPs":["fd7a:115c:a1e0::1"],"Online":true}"#.utf8))
+        expect(ssh6.sshURL?.absoluteString == "ssh://[fd7a:115c:a1e0::1]", "IPv6-only SSH opens a valid URL")
         expect(older.taildropUnavailableReason == nil, "older peers without TaildropTarget remain compatible")
         let unknown = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"HostName":"x","TaildropTarget":0}"#.utf8))
         expect(unknown.taildropUnavailableReason != nil, "explicitly unknown target is not declared available")
@@ -79,6 +88,17 @@ struct CoreTests {
         expect(preferences.wantRunning == true && !preferences.hasExitNode,
                "preferences decode without retaining private fields")
         expect(!preferences.advertisesExitNode, "missing AdvertiseRoutes does not advertise an exit node")
+        var refresh = StatusRefreshQueue()
+        var completed = [Int]()
+        expect(refresh.begin { completed.append(1) }, "a status refresh starts a single worker")
+        expect(!refresh.begin { completed.append(2) }, "a second caller does not start a parallel worker")
+        expect(refresh.finish() == nil && completed.isEmpty, "a read predating a command cannot satisfy a fresh completion")
+        expect(refresh.begin(), "the coalesced follow-up runs")
+        refresh.invalidate()
+        expect(refresh.finish() == nil, "an event invalidates an older in-flight snapshot")
+        expect(refresh.begin() && !refresh.begin(), "ordinary refreshes share an in-flight read")
+        refresh.finish()?.forEach { $0() }
+        expect(completed == [1, 2] && !refresh.inFlight, "completions run once and in order after a fresh read")
         let routeCases: [([String], Bool)] = [
             ([], false), (["10.0.0.0/24"], false),
             (["0.0.0.0/0", "::/0"], true), (["0.0.0.0/0"], true), (["::/0"], true)
@@ -113,6 +133,18 @@ struct CoreTests {
         oversized.consume(Data("HTTP/1.1 200 OK\r\n\r\n".utf8))
         for _ in 0..<70 { oversized.consume(Data(repeating: 120, count: 16_384)) }
         expect(oversizedToken.isCancelled, "unterminated NDJSON has a bounded buffer")
+        let hugeHeaders = CancellationToken()
+        let hugeStream = BusStreamDecoder(cancellation: hugeHeaders) { _ in failures += 1 }
+        hugeStream.consume(Data(("HTTP/1.1 200 OK\r\nX: " + String(repeating: "x", count: 32_740)).utf8))
+        hugeStream.consume(Data("yyyyyyyyyyyyyyyyyyyy\r\n\r\n{\"State\":6}\n".utf8))
+        expect(hugeHeaders.isCancelled && hugeStream.outcome().error != nil,
+               "header limit is enforced even when the final chunk contains the delimiter")
+        var batched = [Int]()
+        let batchStream = BusStreamDecoder(cancellation: CancellationToken()) { if let state = $0.state { batched.append(state) } }
+        for byte in "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\n\n\n{\"State\":6}\r\n{\"State\":3}\n".utf8 {
+            batchStream.consume(Data([byte]))
+        }
+        expect(batched == [6, 3], "bytewise interim response and CRLF events are consumed in order")
 
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         let executor = ProcessExecutor()
@@ -197,6 +229,16 @@ struct CoreTests {
                "public IP classification excludes RFC1918, CGNAT, ULA, benchmark, and documentation ranges")
         expect(TailscaleNetworkHelpers.isValidProfileID("7f7b") && !TailscaleNetworkHelpers.isValidProfileID("7f7b;id"),
                "profile ID validator rejects unsafe characters")
+        expect(!TailscaleNetworkHelpers.isValidProfileID("--list"), "profile IDs cannot be CLI flags")
+        expect(!TailscaleNetworkHelpers.isValidIP("1.2.3.4\u{0}trailing") &&
+               !TailscaleNetworkHelpers.isPublicIP("2606:4700::1\u{0}trailing"),
+               "IP parsing rejects embedded NUL and trailing characters")
+        expect(TailscaleNetworkHelpers.extractHost(from: "[2001:db8::1]oops") == nil &&
+               TailscaleNetworkHelpers.extractHost(from: "132.145.88.53:65536") == nil,
+               "malformed endpoint suffixes do not produce a public IP")
+        let mixedPeer = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"TailscaleIPs":["bad","fd7a:115c:a1e0::1"],"Online":false,"CurAddr":"1.2.3.4:1234"}"#.utf8))
+        expect(mixedPeer.primaryAddress == "fd7a:115c:a1e0::1", "a valid IPv6 target wins over an invalid first address")
+        expect(mixedPeer.connectionSummary == "Offline", "an offline peer is not labeled direct using its last endpoint")
 
         let richPeerJSON = #"{"ID":"node-1","HostName":"box","DNSName":"box.tail.ts.net.","OS":"linux","TailscaleIPs":["100.100.1.0","fd7a:115c:a1e0::1"],"CurAddr":"132.145.88.53:41641","Addrs":["192.168.1.5:41641","132.145.88.53:41641"],"Relay":"tok","Online":true,"RxBytes":2048,"TxBytes":4096}"#
         let richPeer = try JSONDecoder().decode(PeerInfo.self, from: Data(richPeerJSON.utf8))

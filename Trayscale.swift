@@ -7,15 +7,6 @@ import UserNotifications
 // Tailscale preferences and file copies stay in the official Tailscale CLI.
 // Optional OS route changes belong to the independent, privileged route helper.
 
-private struct TransferTarget {
-    let name: String
-    let address: String
-
-    var cliDestination: String {
-        address.contains(":") ? "[\(address)]:" : "\(address):"
-    }
-}
-
 private struct DropSelection {
     let paths: [String]
     let excluded: [String]
@@ -40,6 +31,13 @@ private struct CopyPayload {
 private struct PingTarget {
     let name: String
     let ip: String
+}
+
+// AppKit asks for the contents of a device's submenu when it opens. Keep
+// the snapshot on the submenu so a background refresh cannot retarget it.
+private final class DeviceMenu: NSMenu {
+    var peer: PeerInfo?
+    var isOwn = false
 }
 
 private enum MenuBarIconState {
@@ -186,24 +184,27 @@ private enum ManagedRoutingOperations {
     static func prepareSelection(cancellation: CancellationToken) throws -> RouteHelperStatus {
         let helper = RouteHelperClient()
         let deadline = ProcessInfo.processInfo.systemUptime + 6
-        var action = RouteHelperAction.reconcile
+        var previousUpdate: TimeInterval?
         while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
-            let response = try helper.request(action, timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            let response = try helper.request(previousUpdate == nil ? .reconcile : .status,
+                                              timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
             guard response.ok, let status = response.status else {
                 throw RouteHelperClientError.notPrepared(response.error ?? "The routing helper could not prepare this connection.")
-            }
-            if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
-                throw RouteHelperClientError.notPrepared(status.message)
             }
             guard status.enabled else {
                 throw RouteHelperClientError.notPrepared("Enable Managed Exit Routing before selecting an Exit Node.")
             }
-            let age = Date().timeIntervalSince1970 - status.updatedAt
-            if age >= -1, age <= 5, ["ready", "active", "partial"].contains(status.phase) {
-                return status
+            if let previousUpdate {
+                if status.observedSinceReconcile(previousUpdate: previousUpdate, now: Date().timeIntervalSince1970) {
+                    if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
+                        throw RouteHelperClientError.notPrepared(status.message)
+                    }
+                    if ["ready", "active", "partial"].contains(status.phase) { return status }
+                }
+            } else {
+                previousUpdate = status.updatedAt
             }
-            action = .status
             Thread.sleep(forTimeInterval: 0.2)
         }
         throw RouteHelperClientError.notPrepared("Managed routing is not ready yet. Check its status and try again after it identifies the physical connection and Tailscale interface.")
@@ -336,18 +337,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var notifier: NativeNotifier?
     private var client: TailscaleClient!
     private var watcher: TailscaleBusWatcher?
-    private var status: TailscaleStatus?
+    private var status: TailscaleStatus? {
+        didSet {
+            // Build the menu's device lists once per snapshot, not on each
+            // hover, helper poll or submenu construction.
+            peers = (status?.peer ?? [:]).values.sorted {
+                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+            }
+            let owner = status?.selfNode?.userID
+            func isMine(_ peer: PeerInfo) -> Bool { owner != nil && owner != 0 && peer.userID == owner }
+            let onlineFirst = peers.filter { $0.online == true } + peers.filter { $0.online != true }
+            ownPeers = onlineFirst.filter(isMine)
+            otherPeers = onlineFirst.filter { !isMine($0) }
+        }
+    }
+    private var peers: [PeerInfo] = []
+    private var ownPeers: [PeerInfo] = []
+    private var otherPeers: [PeerInfo] = []
     private var preferences: DaemonPreferences?
     private var profiles: [TailscaleProfile] = []
     private var currentProfileID: String?
+    private var profileRefresh = StatusRefreshQueue()
+    private var lastProfileRefresh: TimeInterval?
     private var pingCache: [String: (summary: String, date: Date)] = [:]
     private var pingInFlight: Set<String> = []
     private var egressCheckInFlight = false
     private var daemonReachable = false
     private var running = false
     private var hovering = false
-    private var refreshing = false
-    private var refreshAgain = false
+    private var statusRefresh = StatusRefreshQueue()
+    private var lastIcon: MenuBarIconState?
     private var refreshTimer: Timer?
     private var routingTimer: Timer?
     private var routingStatus: RouteHelperStatus?
@@ -358,6 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastRoutingPoll: Date?
     private var refreshWork: DispatchWorkItem?
     private var watchError: String?
+    private var statusError: String?
     private var preferenceError: String?
     private var authURL: URL?
     private var lastNotice: RecentNotice?
@@ -424,20 +444,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
     }
 
-    private var peers: [PeerInfo] {
-        Array((status?.peer ?? [:]).values).sorted {
-            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-        }
-    }
-
-    private var ownPeers: [PeerInfo] {
-        guard let userID = status?.selfNode?.userID, userID != 0 else { return [] }
-        return peers.filter { $0.userID == userID }.sorted {
-            if ($0.online ?? false) != ($1.online ?? false) { return $0.online ?? false }
-            return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-        }
-    }
-
     private func migrateLegacyPreferencesIfNeeded() {
         guard !defaults.bool(forKey: legacyMigrationDoneKey) else { return }
         if let legacy = defaults.persistentDomain(forName: legacyBundleIdentifier) {
@@ -469,7 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.messageText = "Legacy TailscaleTray Is Running"
             alert.informativeText = "Quit TailscaleTray from its menu bar icon, then reopen Trayscale so the two apps do not access the same Taildrop inbox simultaneously."
             alert.runModal()
-            legacy.activate(options: [.activateIgnoringOtherApps])
+            legacy.activate(options: [])
             NSApp.terminate(nil)
             return
         }
@@ -482,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 alert.informativeText = "Please quit the running app from its menu and relaunch this one. Only one instance may run at a time so two apps do not access the same inbox simultaneously."
                 alert.runModal()
             }
-            existing.activate(options: [.activateIgnoringOtherApps])
+            existing.activate(options: [])
             NSApp.terminate(nil)
             return
         }
@@ -550,6 +556,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func willSleep() {
         sleeping = true
+        statusRefresh.invalidate()
+        profileRefresh.invalidate()
+        lastProfileRefresh = nil
         stopInboxWait()
     }
 
@@ -560,7 +569,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher?.reconnect()
         refreshStatus()
         refreshRoutingHelper(force: true)
-        ensureInboxWait()
     }
 
     private func startBusWatcher() {
@@ -590,6 +598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let url = event.browseToURL { updateAuthURL(url) }
         // FilesWaiting is intentionally unused. A cancellable /files/ long poll owns receiving.
         if event.state != nil || event.prefs != nil || event.browseToURL != nil {
+            statusRefresh.invalidate()
             scheduleRefresh()
         }
         updateIcon()
@@ -607,44 +616,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshStatus(completion: (() -> Void)? = nil) {
         guard !terminating, !sleeping else { completion?(); return }
-        if refreshing {
-            refreshAgain = true
-            // A caller requiring a fresh completion can retry after the current bounded request.
-            if let completion {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                    self?.refreshStatus(completion: completion)
-                }
-            }
-            return
-        }
-        refreshing = true
+        guard statusRefresh.begin(completion: completion) else { return }
+        refreshWork?.cancel()
+        refreshWork = nil
         let currentClient = client!
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let stateResult = Result { try currentClient.status() }
             let prefsResult = Result { try currentClient.preferences() }
-            let profilesResult = Result { try currentClient.profiles() }
-            let currentProfileResult = Result { try currentClient.currentProfile() }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
-                self.refreshing = false
+                guard let completions = self.statusRefresh.finish() else {
+                    if !self.sleeping { self.scheduleRefresh() }
+                    return
+                }
                 switch stateResult {
                 case .success(let state):
+                    let changed = self.status?.selfNode?.id != state.selfNode?.id
+                        || self.status?.selfNode?.userID != state.selfNode?.userID
                     self.status = state
+                    self.statusError = nil
                     self.daemonReachable = true
                     self.running = state.backendState == "Running"
                     if self.running { self.authURL = nil }
-                    else if let url = state.authURL { self.updateAuthURL(url) }
+                    else if let url = state.authURL, !url.isEmpty { self.updateAuthURL(url) }
+                    if changed { self.resetProfileState() }
+                    self.refreshProfiles()
                 case .failure(let error):
+                    self.status = nil
                     self.daemonReachable = false
                     self.running = false
-                    self.watchError = error.localizedDescription
+                    self.authURL = nil
+                    self.statusError = error.localizedDescription
+                    self.resetProfileState()
                 }
                 switch prefsResult {
                 case .success(let prefs): self.preferences = prefs; self.preferenceError = nil
                 case .failure(let error): self.preferences = nil; self.preferenceError = error.localizedDescription
                 }
-                if case .success(let list) = profilesResult { self.profiles = list }
-                if case .success(let current) = currentProfileResult { self.currentProfileID = current?.id }
                 if self.running && self.daemonReachable {
                     if self.manualReceivePending && self.receiveToken == nil && !self.sleeping {
                         self.manualReceivePending = false
@@ -653,11 +661,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 else { self.stopInboxWait() }
                 self.updateIcon()
-                completion?()
-                if self.refreshAgain {
-                    self.refreshAgain = false
-                    self.scheduleRefresh()
+                completions.forEach { $0() }
+            }
+        }
+    }
+
+    private func resetProfileState() {
+        profileRefresh.invalidate()
+        lastProfileRefresh = nil
+        profiles = []
+        currentProfileID = nil
+        pingCache.removeAll()
+        stopInboxWait()
+    }
+
+    // Optional account endpoints may be slow or unavailable. They must not
+    // delay connection changes, Taildrop, or settings completions.
+    private func refreshProfiles() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastProfileRefresh, now - last < 60 { return }
+        guard daemonReachable, !sleeping, profileRefresh.begin() else { return }
+        lastProfileRefresh = now
+        let currentClient = client!
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let list = (try? currentClient.profiles()) ?? []
+            let current = try? currentClient.currentProfile()
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                guard self.profileRefresh.finish() != nil else {
+                    self.refreshProfiles()
+                    return
                 }
+                self.profiles = list
+                self.currentProfileID = current?.id
             }
         }
     }
@@ -680,23 +716,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if !daemonReachable || !running { iconState = .disconnected }
         else if hasExit { iconState = exitCovered ? .exitNodeActive : .exitNodeWarning }
         else { iconState = .connected }
-        let icon = TrayscaleIcons.menuBarIcon(state: iconState)
-        icon.accessibilityDescription = "Tailscale"
-        button.image = icon
-        button.title = ""
+        if iconState != lastIcon {
+            let icon = TrayscaleIcons.menuBarIcon(state: iconState)
+            icon.accessibilityDescription = "Tailscale"
+            button.image = icon
+            button.title = ""
+            lastIcon = iconState
+        }
         button.highlight(hovering || openMenu != nil)
         let state = daemonReachable ? (running ? "Connected" : "Disconnected") : "Checking daemon connection"
         let transfers = sends.count + (receiveToken == nil ? 0 : 1)
         let transferSuffix = transfers > 0 ? " · \(transfers) \(transfers == 1 ? "transfer" : "transfers")" : ""
         let routingSuffix = hasExit ? " · Exit routing: \(routingSummary)" : ""
-        button.toolTip = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)"
-        button.setAccessibilityLabel(button.toolTip ?? "Tailscale")
+        let detail = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)"
+        if button.toolTip != detail {
+            button.toolTip = detail
+            button.setAccessibilityLabel(detail)
+        }
     }
 
     private func notify(_ title: String, _ message: String, system: Bool = true) {
         guard !terminating else { return }
-        // Diagnostic logs contain the operation title only, never file paths, URLs or CLI output.
-        logger.info("\(title, privacy: .public)")
+        // Titles may contain a device name. Keep it private in unified logs.
+        logger.info("\(title, privacy: .private)")
         lastNotice = RecentNotice(title: title, message: String(message.prefix(4000)), date: Date())
         if system { notifier?.post(title: title, message: message) }
     }
@@ -723,8 +765,8 @@ private extension AppDelegate {
                     self.routingError = error.localizedDescription
                     // Keep only the last-known opt-in state, never treat stale
                     // route flags as current when the service is unavailable.
+                    self.updateIcon()
                 }
-                self.updateIcon()
             }
         }
     }
@@ -732,7 +774,9 @@ private extension AppDelegate {
     func applyRoutingResponse(_ response: RouteHelperResponse) {
         if let snapshot = response.status {
             routingStatus = snapshot
-            defaults.set(snapshot.enabled, forKey: routingEnabledCacheKey)
+            if defaults.bool(forKey: routingEnabledCacheKey) != snapshot.enabled {
+                defaults.set(snapshot.enabled, forKey: routingEnabledCacheKey)
+            }
         }
         routingError = response.ok ? nil : (response.error ?? "The routing helper could not complete the request.")
         updateIcon()
@@ -811,7 +855,7 @@ private extension AppDelegate {
         let issue = item("Open GitHub Issue #1650…", #selector(openExitNodeIssue), enabled: true)
         issue.toolTip = "Using an Exit Node as a client is not officially supported on open-source macOS tailscaled (#1650). Clearing the Exit Node may drop the default route (#21395)."
         routingMenu.addItem(issue)
-        appendRoot("Experimental Fix (Issue #1650) · \(routingShortStatus)", submenu: routingMenu, to: menu,
+        appendRoot("Managed Exit Routing · \(routingShortStatus)", submenu: routingMenu, to: menu, symbol: "point.3.connected.trianglepath.dotted",
                    toolTip: "Managed Exit Routing helper for open-source macOS tailscaled (#1650 / #21395).")
     }
 
@@ -914,7 +958,7 @@ private extension AppDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Install the Routing Helper Once"
-            alert.informativeText = "Review the bundled script (preferring an /Applications or Homebrew install) before running this command in Terminal with administrator permission. It installs a separate routing service for your user. Then enable it in Trayscale → Exit Node → Experimental Fix (Issue #1650). The Tailscale daemon remains the official upstream build."
+            alert.informativeText = "Review the bundled script before running this command in Terminal with administrator permission. It installs a separate routing service for your user. Then choose Exit Node → Managed Exit Routing → Enable Managed Exit Routing. The Tailscale daemon stays unchanged."
             let commandField = NSTextField(wrappingLabelWithString: command)
             commandField.isSelectable = true
             commandField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -950,17 +994,17 @@ private extension AppDelegate {
         updateIcon()
     }
 
-    func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true) -> NSMenuItem {
+    func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true, symbol: String? = nil) -> NSMenuItem {
         let result = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        if let symbol { result.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         result.target = self
         result.isEnabled = enabled && action != nil
         return result
     }
 
-    func appendRoot(_ title: String, submenu: NSMenu, to menu: NSMenu,
+    func appendRoot(_ title: String, submenu: NSMenu, to menu: NSMenu, symbol: String? = nil,
                     action: Selector? = nil, representedObject: Any? = nil, toolTip: String? = nil) {
-        let root = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        if action != nil { root.target = self }
+        let root = item(title, action, symbol: symbol)
         root.representedObject = representedObject
         root.toolTip = toolTip
         root.submenu = submenu
@@ -970,13 +1014,16 @@ private extension AppDelegate {
 
     func populateMainMenu(_ menu: NSMenu) {
         menu.removeAllItems()
-        let ip = status?.selfNode?.ipv4Address ?? status?.selfNode?.tailscaleIPs?.first ?? "-"
+        let ip = status?.selfNode?.primaryAddress
         let headline: String
-        if !daemonReachable { headline = refreshing ? "Checking Tailscale status…" : "Unable to connect to tailscaled" }
-        else { headline = running ? "Connected · \(ip)" : "Disconnected · \(status?.backendState ?? "Unknown")" }
-        menu.addItem(item(headline))
+        if !daemonReachable { headline = statusRefresh.inFlight ? "Checking Tailscale status…" : "Unable to connect to tailscaled" }
+        else { headline = running ? "Connected" + (ip.map { " · \($0)" } ?? "") : "Disconnected · \(status?.backendState ?? "Unknown")" }
+        let stateSymbol = daemonReachable && running ? "checkmark.circle.fill" :
+            (!daemonReachable && statusRefresh.inFlight ? "ellipsis.circle" : "minus.circle")
+        menu.addItem(item(headline, symbol: stateSymbol))
         let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : "Updating settings…",
-                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight)
+                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight,
+                          symbol: "power")
         menu.addItem(toggle)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
@@ -990,7 +1037,7 @@ private extension AppDelegate {
                 entry.toolTip = warning
                 healthMenu.addItem(entry)
             }
-            appendRoot("Health Warnings (\(warnings.count))", submenu: healthMenu, to: menu)
+            appendRoot("Health Warnings (\(warnings.count))", submenu: healthMenu, to: menu, symbol: "exclamationmark.triangle")
         }
         menu.addItem(.separator())
 
@@ -1011,15 +1058,16 @@ private extension AppDelegate {
             let prefsReady = preferences != nil
             let hasSelectedExit = preferences?.hasExitNode ?? (active != nil)
             let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil && !routingCommandInFlight)
-            none.representedObject = TransferTarget(name: "None", address: "")
+            none.representedObject = TransferTarget(name: "None", address: "", peerID: nil)
             none.state = hasSelectedExit ? .off : .on
             exitMenu.addItem(none)
             if !exitNodes.isEmpty { exitMenu.addItem(.separator()) }
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
                 let entry = item(title, #selector(selectExitNode(_:)),
-                                 enabled: prefsReady && !advertising && controlToken == nil && !routingCommandInFlight && (peer.online == true || peer.exitNode == true))
-                entry.representedObject = TransferTarget(name: peer.displayName, address: peer.primaryAddress)
+                                 enabled: prefsReady && !advertising && controlToken == nil && !routingCommandInFlight
+                                    && peer.primaryAddress != nil && (peer.online == true || peer.exitNode == true))
+                entry.representedObject = peer.transferTarget
                 entry.state = peer.exitNode == true ? .on : .off
                 entry.toolTip = !prefsReady
                     ? "Waiting for current daemon preferences before selecting an Exit Node."
@@ -1049,8 +1097,9 @@ private extension AppDelegate {
             exitMenu.addItem(.separator())
             exitMenu.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
                                   #selector(verifyEgressIP), enabled: !egressCheckInFlight))
-            var exitRootTitle = active.map { "Exit Node Selected: \(cleanLabel($0.displayName))" } ??
-                (preferences?.hasExitNode == true ? "Exit Node: Selected" : "Exit Node: None")
+            let exitName = active.map { cleanLabel($0.displayName) } ??
+                (preferences?.hasExitNode == true ? "Selected" : (prefsReady ? "None" : "Unknown"))
+            var exitRootTitle = "Exit Node · \(exitName)"
             if routingSnapshotIsFresh && routingStatus?.phase == "conflict" {
                 exitRootTitle += " · Route Conflict"
             } else if routingSnapshotIsFresh,
@@ -1059,33 +1108,34 @@ private extension AppDelegate {
                       helperVersion != appVersion {
                 exitRootTitle += " · Helper Update"
             }
-            appendRoot(exitRootTitle, submenu: exitMenu, to: menu)
+            appendRoot(exitRootTitle, submenu: exitMenu, to: menu, symbol: "arrow.up.right.circle")
+            menu.addItem(.separator())
 
             let sendMenu = NSMenu()
             sendMenu.autoenablesItems = false
             if ownPeers.isEmpty { sendMenu.addItem(item("No eligible devices on your account")) }
             for peer in ownPeers {
-                let reason = peer.taildropUnavailableReason
+                let reason = peer.sendUnavailableReason
                 let entry = item(peerMenuTitle(peer), #selector(selectFiles(_:)), enabled: reason == nil)
-                entry.representedObject = TransferTarget(name: peer.displayName, address: peer.primaryAddress)
+                entry.representedObject = peer.transferTarget
                 entry.toolTip = reason ?? peer.primaryAddress
                 sendMenu.addItem(entry)
             }
-            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu)
-            menu.addItem(.separator())
+            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu, symbol: "paperplane")
         } else {
             appendRoutingMenu(to: menu)
             menu.addItem(.separator())
         }
 
-        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive))
+        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive), symbol: "arrow.down.circle")
         auto.state = autoReceiveEnabled ? .on : .off
         menu.addItem(auto)
         menu.addItem(item(receiveToken == nil ? "Check Inbox Now" : "Receiving · Check Again When Done",
-                          #selector(receiveNow), enabled: daemonReachable && running))
-        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil))
-        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory)))
+                          #selector(receiveNow), enabled: daemonReachable && running, symbol: "tray"))
+        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory), symbol: "folder"))
         menu.items.last?.toolTip = downloadDirectory.path
+        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil,
+                          symbol: "folder.badge.gearshape"))
         if !sends.isEmpty || receiveToken != nil {
             let transfers = NSMenu()
             transfers.autoenablesItems = false
@@ -1101,17 +1151,19 @@ private extension AppDelegate {
         if daemonReachable {
             appendSettingsAndAccountsMenu(to: menu)
         }
-        menu.addItem(item("Open Admin Console…", #selector(openAdminConsole)))
+        menu.addItem(item("Open Admin Console…", #selector(openAdminConsole), symbol: "safari"))
         menu.addItem(.separator())
-        menu.addItem(item("Refresh Status", #selector(refreshNow), enabled: !refreshing))
-        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher)))
-        if watchError != nil || lastInboxError != nil || preferenceError != nil || (managedRoutingEnabled && routingError != nil) {
-            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics)))
+        let refresh = item("Refresh Status", #selector(refreshNow), symbol: "arrow.clockwise")
+        refresh.keyEquivalent = "r"
+        menu.addItem(refresh)
+        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher), symbol: "waveform.path.ecg"))
+        if statusError != nil || watchError != nil || lastInboxError != nil || preferenceError != nil || (managedRoutingEnabled && routingError != nil) {
+            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics), symbol: "exclamationmark.triangle"))
         } else {
-            menu.addItem(item("Installation Info…", #selector(showDiagnostics)))
+            menu.addItem(item("Installation Info…", #selector(showDiagnostics), symbol: "info.circle"))
         }
         if let notice = lastNotice {
-            menu.addItem(item("Last Notice: \(cleanLabel(notice.title))", #selector(showLastNotice)))
+            menu.addItem(item("Last Notice · \(cleanLabel(notice.title))", #selector(showLastNotice), symbol: "bell"))
         }
         menu.addItem(.separator())
         let quit = item("Quit Trayscale", #selector(quitApp))
@@ -1152,12 +1204,11 @@ private extension AppDelegate {
         sub.addItem(.separator())
         sub.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
                          #selector(verifyEgressIP), enabled: !egressCheckInFlight))
-        let addrSuffix = selfNode.ipv4Address.map { " (\($0))" } ?? ""
-        let copyAction: Selector? = selfNode.ipv4Address != nil ? #selector(copyMenuValue(_:)) : nil
-        let copyPayload = selfNode.ipv4Address.map { CopyPayload(label: "\(selfNode.displayName) IPv4", value: $0) }
-        appendRoot("This Device: \(cleanLabel(selfNode.displayName))\(addrSuffix)", submenu: sub, to: menu,
+        let copyAction: Selector? = selfNode.primaryAddress != nil ? #selector(copyMenuValue(_:)) : nil
+        let copyPayload = selfNode.primaryAddress.map { CopyPayload(label: "Tailscale IP", value: $0) }
+        appendRoot("This Device · \(cleanLabel(selfNode.displayName))", submenu: sub, to: menu, symbol: "desktopcomputer",
                    action: copyAction, representedObject: copyPayload,
-                   toolTip: selfNode.ipv4Address.map { "Click to copy \($0)" })
+                   toolTip: selfNode.primaryAddress.map { "Click to copy \($0)" })
     }
 
     func appendNetworkDevicesMenu(to menu: NSMenu) {
@@ -1168,36 +1219,48 @@ private extension AppDelegate {
         if allPeers.isEmpty {
             devicesMenu.addItem(item("No other devices on this tailnet"))
         } else {
-            let myUID = status?.selfNode?.userID
-            let sortPeers: (PeerInfo, PeerInfo) -> Bool = { a, b in
-                if (a.online ?? false) != (b.online ?? false) { return a.online ?? false }
-                return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
+            if !ownPeers.isEmpty {
+                devicesMenu.addItem(item("My Devices (\(ownPeers.count))"))
+                for peer in ownPeers { appendDeviceSubmenu(peer, isOwn: true, to: devicesMenu) }
             }
-            let mine = allPeers.filter { myUID != nil && myUID != 0 && $0.userID == myUID }.sorted(by: sortPeers)
-            let others = allPeers.filter { !(myUID != nil && myUID != 0 && $0.userID == myUID) }.sorted(by: sortPeers)
-            if !mine.isEmpty {
-                devicesMenu.addItem(item("My Devices (\(mine.count)) · Click to copy IPv4"))
-                for peer in mine { appendDeviceSubmenu(peer, isOwn: true, to: devicesMenu) }
-            }
-            if !others.isEmpty {
-                if !mine.isEmpty { devicesMenu.addItem(.separator()) }
-                let header = mine.isEmpty ? "Devices (\(others.count)) · Click to copy IPv4" : "Other Devices (\(others.count))"
+            if !otherPeers.isEmpty {
+                if !ownPeers.isEmpty { devicesMenu.addItem(.separator()) }
+                let header = ownPeers.isEmpty ? "Devices (\(otherPeers.count))" : "Other Devices (\(otherPeers.count))"
                 devicesMenu.addItem(item(header))
-                for peer in others { appendDeviceSubmenu(peer, isOwn: false, to: devicesMenu) }
+                for peer in otherPeers { appendDeviceSubmenu(peer, isOwn: false, to: devicesMenu) }
             }
         }
-        appendRoot("Network Devices (\(onlineCount)/\(allPeers.count) online)", submenu: devicesMenu, to: menu)
+        appendRoot("Network Devices · \(onlineCount)/\(allPeers.count) online", submenu: devicesMenu, to: menu, symbol: "network")
     }
 
     func appendDeviceSubmenu(_ peer: PeerInfo, isOwn: Bool, to menu: NSMenu) {
-        let sub = NSMenu()
+        let sub = DeviceMenu()
+        sub.peer = peer
+        sub.isOwn = isOwn
         sub.autoenablesItems = false
+        sub.delegate = self
+        let bullet = peer.online == true ? "●" : "○"
+        let v4 = peer.ipv4Address
+        let addrSuffix = v4.map { " · \($0)" } ?? ""
+        let exitBadge = peer.exitNode == true ? " [Exit]" : ""
+        let quickCopyIP = v4 ?? peer.ipv6Address
+        let copyAction: Selector? = quickCopyIP != nil ? #selector(copyMenuValue(_:)) : nil
+        let copyPayload = quickCopyIP.map {
+            CopyPayload(label: "\(peer.displayName) \(v4 != nil ? "IPv4" : "IPv6")", value: $0)
+        }
+        appendRoot("\(bullet) \(cleanLabel(peer.displayName))\(addrSuffix)\(exitBadge)", submenu: sub, to: menu,
+                   action: copyAction, representedObject: copyPayload,
+                   toolTip: quickCopyIP.map { "Click to copy \($0)" })
+    }
+
+    func populateDeviceMenu(_ sub: DeviceMenu) {
+        guard let peer = sub.peer else { return }
+        sub.removeAllItems()
         sub.addItem(item(cleanLabel(peer.connectionSummary)))
         if let traffic = peer.trafficSummary {
             sub.addItem(item("Traffic: \(traffic)"))
         }
-        let pingKey = peer.ipv4Address ?? peer.primaryAddress
-        if let cached = pingCache[pingKey] {
+        if let pingKey = peer.primaryAddress, let cached = pingCache[pingKey] {
             let age = Int(max(0, Date().timeIntervalSince(cached.date)))
             let ageLabel = age < 60 ? "\(age)s ago" : "\(age / 60)m ago"
             sub.addItem(item("Last Ping (\(ageLabel)): \(cleanLabel(cached.summary))"))
@@ -1223,48 +1286,37 @@ private extension AppDelegate {
             pingItem.representedObject = PingTarget(name: peer.displayName, ip: pingIP)
             sub.addItem(pingItem)
         }
-        if peer.isSSHCapable, let sshHost = peer.sshTarget {
+        if let url = peer.sshURL {
             let sshItem = item("Open SSH in Terminal…", #selector(openSSH(_:)))
-            sshItem.representedObject = sshHost
-            sshItem.toolTip = "ssh://\(sshHost)"
+            sshItem.representedObject = url
+            sshItem.toolTip = url.absoluteString
             sub.addItem(sshItem)
         }
-        if isOwn {
-            let reason = peer.taildropUnavailableReason
+        if sub.isOwn {
+            let reason = peer.sendUnavailableReason
             let sendItem = item("Send Files via Taildrop…", #selector(selectFiles(_:)), enabled: reason == nil)
-            sendItem.representedObject = TransferTarget(name: peer.displayName, address: peer.primaryAddress)
+            sendItem.representedObject = peer.transferTarget
             sendItem.toolTip = reason ?? "Send files to \(peer.displayName)"
             sub.addItem(sendItem)
         }
-        let bullet = peer.online == true ? "●" : "○"
-        let addrSuffix = peer.ipv4Address.map { " · \($0)" } ?? ""
-        let exitBadge = peer.exitNode == true ? " [Exit]" : ""
-        let quickCopyIP = peer.ipv4Address ?? peer.ipv6Address
-        let copyAction: Selector? = quickCopyIP != nil ? #selector(copyMenuValue(_:)) : nil
-        let copyPayload = quickCopyIP.map {
-            CopyPayload(label: "\(peer.displayName) \(peer.ipv4Address != nil ? "IPv4" : "IPv6")", value: $0)
-        }
-        appendRoot("\(bullet) \(cleanLabel(peer.displayName))\(addrSuffix)\(exitBadge)", submenu: sub, to: menu,
-                   action: copyAction, representedObject: copyPayload,
-                   toolTip: quickCopyIP.map { "Click to copy \($0)" })
     }
 
     func appendSettingsAndAccountsMenu(to menu: NSMenu) {
         let settingsMenu = NSMenu()
         settingsMenu.autoenablesItems = false
         let busy = controlToken != nil || routingCommandInFlight
-        let routesItem = item("Accept Subnet Routes (--accept-routes)", #selector(toggleAcceptRoutes),
+        let routesItem = item("Accept Subnet Routes", #selector(toggleAcceptRoutes),
                               enabled: !busy && preferences?.routeAll != nil)
         routesItem.state = preferences?.routeAll == true ? .on : .off
         routesItem.toolTip = preferenceError ?? "Accept subnet routes advertised by other devices on your tailnet."
         settingsMenu.addItem(routesItem)
 
-        let dnsItem = item("Use Tailscale DNS (--accept-dns)", #selector(toggleAcceptDNS),
+        let dnsItem = item("Use Tailscale DNS", #selector(toggleAcceptDNS),
                            enabled: !busy && preferences?.corpDNS != nil)
         dnsItem.state = preferences?.corpDNS == true ? .on : .off
         dnsItem.toolTip = preferenceError ?? "Use MagicDNS and tailnet DNS settings."
         settingsMenu.addItem(dnsItem)
-        appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu)
+        appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu, symbol: "gearshape")
 
         if !profiles.isEmpty {
             let acctMenu = NSMenu()
@@ -1279,7 +1331,7 @@ private extension AppDelegate {
                 acctMenu.addItem(entry)
             }
             let currentLabel = profiles.first(where: { $0.id == currentProfileID })?.displayLabel ?? "Accounts"
-            appendRoot("Account: \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu)
+            appendRoot("Account · \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu, symbol: "person.crop.circle")
         }
     }
 
@@ -1289,11 +1341,16 @@ private extension AppDelegate {
     }
 
     func peerMenuTitle(_ peer: PeerInfo) -> String {
-        let suffix = peer.taildropUnavailableReason.map { " · \($0)" } ?? ""
+        let suffix = peer.sendUnavailableReason.map { " · \($0)" } ?? ""
         return "\(peer.online == true ? "●" : "○") \(cleanLabel(peer.displayName))\(suffix)"
     }
 
-    @objc func refreshNow() { refreshStatus(); refreshRoutingHelper(force: true) }
+    @objc func refreshNow() {
+        lastProfileRefresh = nil
+        statusRefresh.invalidate()
+        refreshStatus()
+        refreshRoutingHelper(force: true)
+    }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
     @objc func quitApp() { NSApp.terminate(nil) }
 
@@ -1304,14 +1361,15 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.1")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.2")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
             "Backend: \(status?.backendState ?? "Pending")",
             "Event Stream: \(watchError == nil ? "Connected or connecting" : "Reconnecting")"
         ]
-        if let error = watchError { lines.append("Event/Status Error: \(error)") }
+        if let error = statusError { lines.append("Status Error: \(error)") }
+        if let error = watchError { lines.append("Event Stream Error: \(error)") }
         if let error = preferenceError { lines.append("Preferences Error: \(error)") }
         if let error = lastInboxError { lines.append("Receive Error: \(error)") }
         lines.append("Managed Routing: \(routingSummary)")
@@ -1362,13 +1420,9 @@ private extension AppDelegate {
     }
 
     @objc func openSSH(_ sender: NSMenuItem) {
-        guard let host = sender.representedObject as? String, !host.isEmpty else { return }
-        var components = URLComponents()
-        components.scheme = "ssh"
-        components.host = host
-        guard let url = components.url else { return }
+        guard let url = sender.representedObject as? URL, url.scheme == "ssh" else { return }
         if !NSWorkspace.shared.open(url) {
-            showAlert("Unable to Open SSH", "No SSH handler could open ssh://\(host).")
+            showAlert("Unable to Open SSH", "No SSH handler could open \(url.absoluteString).")
         }
     }
 
@@ -1410,8 +1464,10 @@ private extension AppDelegate {
                 lines.append("External IPv6: \(check.ipv6 ?? "Unavailable (\(check.ipv6Error ?? "unknown"))")")
                 if let active = self.peers.first(where: { $0.exitNode == true }) {
                     lines.append("Selected Exit Node: \(active.displayName)")
+                } else if self.preferences?.hasExitNode == true {
+                    lines.append("Selected Exit Node: Selected (device unavailable)")
                 } else {
-                    lines.append("Selected Exit Node: None (direct egress)")
+                    lines.append(self.preferences == nil ? "Selected Exit Node: Unknown" : "Selected Exit Node: None")
                 }
                 lines.append("Managed Routing: \(self.routingSummary)")
                 NSApp.activate(ignoringOtherApps: true)
@@ -1476,6 +1532,10 @@ private extension AppDelegate {
     @objc func selectExitNode(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? TransferTarget else { return }
         if !target.address.isEmpty {
+            guard peers.contains(where: { target.matches($0) && $0.exitNodeOption == true }) else {
+                notify("Exit Node Not Changed", "The device list changed. Select the Exit Node again.")
+                return
+            }
             guard let preferences else {
                 notify("Exit Node Not Changed", "Daemon preferences are unavailable; refresh status before selecting an Exit Node.")
                 return
@@ -1511,12 +1571,12 @@ private extension AppDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Result { () -> (CommandResult, RouteHelperResponse?, String?) in
                 if routing == .selectExitNode {
-                    _ = try ManagedRoutingOperations.prepareSelection(cancellation: token)
                     // Revalidate live daemon preferences right before submitting selection.
                     let livePrefs = try currentClient.preferences()
                     if livePrefs.advertisesExitNode {
                         throw RouteHelperClientError.notPrepared("Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
                     }
+                    _ = try ManagedRoutingOperations.prepareSelection(cancellation: token)
                 }
                 // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
                 let result = currentClient.runCLI(args, timeout: 30, cancellation: token)
@@ -1546,6 +1606,7 @@ private extension AppDelegate {
                     if self.routingStatus == nil { self.showRoutingHelperSetup() }
                     return
                 case .success(let (result, helperResponse, helperError)):
+                    if args.first == "switch" { self.resetProfileState() }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
                     else if let error = helperError { self.routingError = error }
                     self.refreshRoutingHelper(force: true)
@@ -1661,10 +1722,9 @@ private extension AppDelegate {
         menu.addItem(.separator())
         if ownPeers.isEmpty { menu.addItem(item("No eligible devices on your account")) }
         for peer in ownPeers {
-            let entry = item(peerMenuTitle(peer), #selector(sendDropped(_:)), enabled: peer.taildropUnavailableReason == nil)
-            entry.toolTip = peer.taildropUnavailableReason ?? peer.primaryAddress
-            entry.representedObject = SendRequest(target: TransferTarget(name: peer.displayName, address: peer.primaryAddress),
-                                                  selection: selection)
+            let entry = item(peerMenuTitle(peer), #selector(sendDropped(_:)), enabled: peer.sendUnavailableReason == nil)
+            entry.toolTip = peer.sendUnavailableReason ?? peer.primaryAddress
+            entry.representedObject = peer.transferTarget.map { SendRequest(target: $0, selection: selection) }
             menu.addItem(entry)
         }
         menu.addItem(.separator())
@@ -1684,6 +1744,10 @@ private extension AppDelegate {
             notify("Taildrop Unavailable", "Tailscale is not connected.")
             return
         }
+        guard status?.containsRecipient(target) == true else {
+            notify("Taildrop Unavailable", "The recipient changed or is no longer available. Select the device again.")
+            return
+        }
         guard sends.count < 3 else {
             notify("Transfer Queue Full", "3 transfers are already in progress. Please try again after one completes.")
             return
@@ -1701,6 +1765,22 @@ private extension AppDelegate {
         notify("Taildrop Send Started", "Sending \(fileLabel) to \(target.name)." + excludedNote)
         let currentClient = client!
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // A file picker can stay open across a profile or peer change.
+            // Check the current account, node identity and address before sending.
+            do {
+                let live = try currentClient.status(cancellation: token)
+                guard live.containsRecipient(target) else {
+                    throw TailscaleClientError.invalidResponse("Recipient changed. Select the device again.")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self, !self.terminating else { return }
+                    self.sends.removeValue(forKey: id)
+                    self.updateIcon()
+                    self.notify(token.isCancelled ? "Taildrop Send Cancelled" : "Taildrop Send Failed", error.localizedDescription)
+                }
+                return
+            }
             let args = ["file", "cp", "--"] + selection.paths + [target.cliDestination]
             let result = currentClient.runCLI(args, timeout: nil, cancellation: token)
             DispatchQueue.main.async {
@@ -1756,7 +1836,9 @@ private extension AppDelegate {
         let currentClient = client!
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // AwaitWaitingFiles returns immediately for an already populated inbox.
-            let result = Result { try currentClient.waitingFiles(waitSeconds: 20, cancellation: token) }
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = Result { try currentClient.waitingFiles(waitSeconds: 25, cancellation: token) }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
             DispatchQueue.main.async {
                 guard let self, !self.terminating,
                       self.inboxGeneration == generation, self.inboxToken === token else { return }
@@ -1766,6 +1848,12 @@ private extension AppDelegate {
                     self.consecutiveInboxTimeouts = 0
                     if files.isEmpty {
                         self.lastInboxError = nil
+                        // An older daemon may ignore waitsec and immediately
+                        // return an empty list. Never spin up curl in a tight loop.
+                        if elapsed < 1 {
+                            self.retryInboxLater()
+                            return
+                        }
                         self.inboxRetrySeconds = 2
                         self.ensureInboxWait()
                     } else {
@@ -1848,8 +1936,10 @@ private extension AppDelegate {
         updateIcon()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let outcome: Result<ReceiveOutcome, Error> = Result {
-                let waiting = try currentClient.waitingFiles(waitSeconds: 0, cancellation: token)
-                if waiting.isEmpty { return ReceiveOutcome(empty: true, result: nil, summary: nil) }
+                if manual {
+                    let waiting = try currentClient.waitingFiles(waitSeconds: 0, cancellation: token)
+                    if waiting.isEmpty { return ReceiveOutcome(empty: true, result: nil, summary: nil) }
+                }
                 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                 guard FileManager.default.isWritableFile(atPath: destination.path) else {
                     throw NSError(domain: "Trayscale", code: 1,
@@ -1881,7 +1971,10 @@ private extension AppDelegate {
                             self.notify("Taildrop Receive Cancelled", "Receive was cancelled. Check the download folder for any partial files.")
                             retryAfterError = true
                         } else if !result.succeeded {
-                            self.reportInboxError(result.failureMessage + "\nSome files may have already been saved. Please check the download folder.", manual: manual)
+                            let detail = ReceiveSummary.parse(result.stderr).map {
+                                "Saved \($0.moved) of \($0.total) files. Check the download folder and remaining inbox files."
+                            } ?? result.failureMessage + "\nSome files may have already been saved. Please check the download folder."
+                            self.reportInboxError(detail, manual: manual)
                             retryAfterError = true
                         } else if let summary = receipt.summary {
                             self.lastInboxError = nil
@@ -1945,6 +2038,7 @@ private enum FileSelectionValidator {
 extension AppDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === mainMenu { populateMainMenu(menu) }
+        else if let device = menu as? DeviceMenu { populateDeviceMenu(device) }
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -1953,6 +2047,24 @@ extension AppDelegate {
     }
 }
 
+#if TRAYSCALE_MENU_TESTS
+extension AppDelegate {
+    // Exercise the real menu without registering a status item, launching
+    // background services or requesting notification permission.
+    func fixtureMenu(status: TailscaleStatus?, preferences: DaemonPreferences?,
+                     routing: RouteHelperStatus, refreshing: Bool = false) -> NSMenu {
+        self.status = status
+        self.preferences = preferences
+        self.routingStatus = routing
+        daemonReachable = status != nil
+        running = status?.backendState == "Running"
+        if refreshing { _ = statusRefresh.begin() }
+        mainMenu.autoenablesItems = false
+        menuNeedsUpdate(mainMenu)
+        return mainMenu
+    }
+}
+#else
 @main
 @MainActor
 struct TrayscaleMain {
@@ -1964,3 +2076,4 @@ struct TrayscaleMain {
         withExtendedLifetime(delegate) { app.run() }
     }
 }
+#endif

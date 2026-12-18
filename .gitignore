@@ -1,4 +1,5 @@
 dist/
 Trayscale.backup.*/
 .DS_Store
+Icon?
 __pycache__/
