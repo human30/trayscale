@@ -400,6 +400,7 @@ private struct ObservedRoute {
     let spec: RouteSpec
     let helperMarker: Bool
     let usable: Bool
+    var directIPv6Default = false
 }
 
 // Native Darwin sysctl(NET_RT_DUMP2) RIB reader. Eliminates repeated netstat
@@ -578,7 +579,22 @@ private enum DarwinRIBReader {
             }
 
             let spec = RouteSpec(family: family, prefix: canonicalPrefix, gateway: gateway, interface: name, scoped: scoped)
-            results.append(ObservedRoute(spec: spec, helperMarker: usable && helperMarker, usable: usable))
+            // `link#N` on the daemon's tunnel can be a valid IPv6 default.
+            // Require a complete sockaddr_dl header whose native-endian
+            // interface index agrees with the routing message itself.
+            var directIPv6Default = false
+            if family == .ipv6, spec.isDefault, !scoped, usable, !helperMarker,
+               (flags & RTF_STATIC) != 0, (flags & RTF_GATEWAY) == 0,
+               let link = addrs[Int(RTAX_GATEWAY)], link.count >= 8,
+               Int32(bytes[link.lowerBound + 1]) == AF_LINK {
+                var linkIndex: UInt16 = 0
+                _ = withUnsafeMutableBytes(of: &linkIndex) { destination in
+                    bytes[(link.lowerBound + 2)..<(link.lowerBound + 4)].copyBytes(to: destination)
+                }
+                directIPv6Default = linkIndex != 0 && linkIndex == hdr.rtm_index
+            }
+            results.append(ObservedRoute(spec: spec, helperMarker: usable && helperMarker, usable: usable,
+                                         directIPv6Default: directIPv6Default))
         }
 
         return results
@@ -817,7 +833,7 @@ private final class RouteController {
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
     private var savedJournal: HelperJournal?
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.2")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.3")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
@@ -1127,7 +1143,8 @@ private final class RouteController {
                     existingRoutes: usableSpecs, ownedRoutes: journal.ownedRoutes,
                     repairPhysicalDefault: shouldRepairBase, exitNodeAllowsIPv6: allowsIPv6,
                     unusableRoutes: unusableSpecs, repairFamilies: allowedRepairFamilies,
-                    blockedFamilies: blockedFamilies)
+                    blockedFamilies: blockedFamilies,
+                    directIPv6DefaultInterface: observed.first(where: { $0.directIPv6Default })?.spec.interface)
                 let plan = RoutePolicy.plan(input: input)
                 journal.ownedRoutes = plan.retainedOwnership
                 if plan.actions.isEmpty {
@@ -1586,6 +1603,31 @@ private func helperSelfTest() throws {
           parsed.contains(where: { !$0.usable && $0.spec.family == .ipv6 && $0.spec.isDefault && !$0.spec.scoped }),
           parsed.contains(where: { $0.usable && $0.helperMarker && $0.spec == RouteSpec(family: .ipv6, prefix: "8000::/1", gateway: nil, interface: "utun8", scoped: false) }) else {
         throw HelperFailure.invalid("Binary RIB fixture assertions failed.")
+    }
+
+    // A live daemon default looks like an unscoped static link#N route.
+    // A different index, a missing or truncated link, and gateway, scoped,
+    // blocked or helper-marked routes must never open the exception.
+    var link = RIBFixtureBuilder.sockaddrLink()
+    link[2] = 12
+    let nativeFlags = RTF_UP | RTF_STATIC
+    let directCases: [(Int32, [UInt8]?, Bool)] = [
+        (nativeFlags, link, true),
+        (nativeFlags, nil, false),
+        (nativeFlags, [4, UInt8(AF_LINK), 12, 0], false),
+        (nativeFlags, [8, UInt8(AF_LINK), 15, 0, 0, 0, 0, 0], false),
+        (RTF_UP, link, false),
+        (nativeFlags | RTF_GATEWAY, link, false),
+        (nativeFlags | RTF_IFSCOPE, link, false),
+        (nativeFlags | RTF_REJECT, link, false),
+        (nativeFlags | RTF_PROTO2, link, false)
+    ]
+    for (flags, gateway, expected) in directCases {
+        let fixture = RIBFixtureBuilder.record(flags: flags, index: 12,
+            dst: RIBFixtureBuilder.sockaddrIn6([UInt8](repeating: 0, count: 16)), gw: gateway, mask: [])
+        guard try DarwinRIBReader.parse(fixture, ifNameLookup: { ifMap[$0] }).first?.directIPv6Default == expected else {
+            throw HelperFailure.invalid("Direct IPv6 default validation failed.")
+        }
     }
 
     // Unresolved interface index on a scoped route must fail closed.

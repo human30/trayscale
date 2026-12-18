@@ -30,6 +30,7 @@ struct RoutePolicyTests {
         var selected = true
         var exitNodeAllowsIPv6 = true
         var tunnel: String? = RoutePolicyTests.tun
+        var directIPv6DefaultInterface: String?
         var paths = [RoutePolicyTests.lan]
         var previous: [PhysicalPath] = []
         var repair = true
@@ -44,7 +45,8 @@ struct RoutePolicyTests {
                 exitNodeSelected: selected, tailscaleInterface: tunnel, physicalPaths: paths,
                 existingRoutes: routes, ownedRoutes: owned, previousPhysicalPaths: previous,
                 repairPhysicalDefault: repair, exitNodeAllowsIPv6: exitNodeAllowsIPv6,
-                unusableRoutes: unusable, repairFamilies: repairFamilies, blockedFamilies: blockedFamilies))
+                unusableRoutes: unusable, repairFamilies: repairFamilies, blockedFamilies: blockedFamilies,
+                directIPv6DefaultInterface: directIPv6DefaultInterface))
         }
 
         mutating func settle() -> [RouteAction] {
@@ -96,6 +98,7 @@ struct RoutePolicyTests {
         testAmbiguousPaths()
         try testJournalObservationRecovery()
         testIPv6ConflictPreservesIPv4()
+        testDualStackHandoffWithDirectTunnelDefault()
         testIPv6ScopedLossAndBlockedBackoffPreserveIPv4()
         testUnusableSlotBlocksBorrowAndOwnership()
         print("\n\(failures == 0 ? "All route policy checks passed." : "\(failures) route policy checks failed.")")
@@ -526,6 +529,73 @@ struct RoutePolicyTests {
         let unusableMarked = RouteObservation(route: route, helperMarker: true, usable: false)
         expect(RouteJournalPolicy.recover(ownedRoutes: [route], pendingAction: add, observations: [unusableMarked]).ownedRoutes.isEmpty,
                "an unusable route in a managed slot never grants or retains cleanup ownership")
+    }
+
+    static func testDualStackHandoffWithDirectTunnelDefault() {
+        let usb = PhysicalPath(family: .ipv4, gateway: "192.0.2.17", interface: "en8")
+        let usb6 = PhysicalPath(family: .ipv6, gateway: "fe80::1", interface: "en8")
+        let native = RouteSpec(family: .ipv6, prefix: "::/0", gateway: nil, interface: tun, scoped: false)
+        var state = Harness()
+        state.routes.append(native)
+        state.directIPv6DefaultInterface = tun
+        _ = state.settle()
+        expect(state.plan().effectiveFamilies == [.ipv4], "a tunnel default alone cannot establish physical IPv6")
+        state.paths = [usb, usb6]
+        state.routes.removeAll { $0 == lan.defaultRoute(scoped: false) }
+        state.routes.append(usb.defaultRoute(scoped: false))
+        let initial = state
+        let actions = state.settle()
+        let additions = actions.filter { $0.kind == .add && $0.route.family == .ipv6 }.map(\.route)
+        expect(additions == [usb6.defaultRoute(scoped: true)] + halves(.ipv6),
+               "handoff prepares the scoped IPv6 underlay before the tunnel splits")
+        expect(state.plan().effectiveFamilies == [.ipv4, .ipv6] && state.plan().conflictedFamilies.isEmpty,
+               "the selected tunnel's verified direct default supports dual-stack routing")
+        expect(!state.owned.contains(native) && !actions.contains { $0.route == native } && state.routes.contains(native),
+               "the existing tunnel default never becomes a helper mutation or cleanup target")
+        expect(state.settle().isEmpty, "repeated native tunnel observations are idempotent")
+
+        var missing = initial
+        missing.routes.removeAll { $0 == native }
+        missing.repair = false
+        _ = missing.settle()
+        expect(!missing.plan().ipv6Active, "old tunnel evidence cannot activate IPv6 after the default disappears")
+        var duplicate = initial
+        duplicate.routes.append(native)
+        _ = duplicate.settle()
+        expect(duplicate.plan().conflictedFamilies == [.ipv6], "duplicate tunnel defaults stay ambiguous")
+        var down = initial
+        down.unusable.append(native)
+        _ = down.settle()
+        expect(down.plan().conflictedFamilies == [.ipv6], "an unusable occupant vetoes the direct tunnel exception")
+        var wrong = initial
+        wrong.directIPv6DefaultInterface = "utun99"
+        _ = wrong.settle()
+        expect(wrong.plan().conflictedFamilies == [.ipv6], "another tunnel cannot satisfy the selected default")
+        var noAdvert = initial
+        noAdvert.exitNodeAllowsIPv6 = false
+        _ = noAdvert.settle()
+        expect(!noAdvert.plan().ipv6Active && noAdvert.owned.allSatisfy { $0.family == .ipv4 },
+               "an IPv4-only peer cannot use a direct IPv6 tunnel default")
+        var foreign = initial
+        foreign.routes.append(RouteSpec(family: .ipv6, prefix: "::/1", gateway: nil, interface: "utun99", scoped: false))
+        _ = foreign.settle()
+        expect(foreign.plan().conflictedFamilies == [.ipv6], "an existing foreign split still blocks IPv6")
+        var change = state
+        change.paths = [lan]
+        change.routes = change.routes.filter { $0 != usb.defaultRoute(scoped: false) } + [lan.defaultRoute(scoped: false)]
+        _ = change.settle()
+        expect(change.plan().effectiveFamilies == [.ipv4] && change.routes.contains(native)
+               && change.owned.allSatisfy { $0.family == .ipv4 },
+               "moving back to IPv4 retires only managed IPv6 routes")
+
+        state.selected = false
+        let clear = state.settle()
+        expect(!clear.contains { $0.route == native } && state.routes.contains(native) && state.owned.isEmpty,
+               "a lingering tunnel default is preserved during deselection")
+        state.routes.removeAll { $0 == native }
+        let repair = state.settle()
+        expect(repair.map(\.route) == [usb6.defaultRoute(scoped: false)] && state.owned.isEmpty,
+               "repair uses only the new physical gateway after the tunnel default disappears")
     }
 
     static func testIPv6ConflictPreservesIPv4() {

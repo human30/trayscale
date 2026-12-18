@@ -138,6 +138,9 @@ struct RoutePolicyInput {
     let exitNodeSelected: Bool
     let exitNodeAllowsIPv6: Bool
     let tailscaleInterface: String?
+    // Fresh RIB evidence of a single static, direct IPv6 default with a
+    // matching link index. A nil gateway in a RouteSpec alone is insufficient.
+    let directIPv6DefaultInterface: String?
     // CURRENT validated SystemConfiguration paths only. Cached paths must not
     // be passed here after a network transition or when no network is present.
     let physicalPaths: [PhysicalPath]
@@ -161,12 +164,14 @@ struct RoutePolicyInput {
          existingRoutes: [RouteSpec], ownedRoutes: [RouteSpec],
          previousPhysicalPaths: [PhysicalPath] = [], repairPhysicalDefault: Bool = false,
          exitNodeAllowsIPv6: Bool = true, unusableRoutes: [RouteSpec] = [],
-         repairFamilies: Set<RouteFamily>? = nil, blockedFamilies: Set<RouteFamily> = []) {
+         repairFamilies: Set<RouteFamily>? = nil, blockedFamilies: Set<RouteFamily> = [],
+         directIPv6DefaultInterface: String? = nil) {
         self.enabled = enabled
         self.daemonRunning = daemonRunning
         self.exitNodeSelected = exitNodeSelected
         self.exitNodeAllowsIPv6 = exitNodeAllowsIPv6
         self.tailscaleInterface = tailscaleInterface
+        self.directIPv6DefaultInterface = directIPv6DefaultInterface
         self.physicalPaths = physicalPaths
         self.existingRoutes = existingRoutes
         self.unusableRoutes = unusableRoutes
@@ -305,14 +310,30 @@ enum RoutePolicy {
             let prospective = unique(scopedDefaults + splits)
             let desired = canPrepareFamily ? prospective : []
             let desiredSet = Set(desired)
+            // On Darwin the daemon can already occupy ::/0 when a dual-stack
+            // connection appears. Keep its direct route intact. Prepare the
+            // scoped underlay and both splits only for the same live tunnel.
+            let directDefault: RouteSpec?
+            if family == .ipv6, canPrepareFamily, let tunnel = tun,
+               input.directIPv6DefaultInterface == tunnel {
+                let candidate = RouteSpec(family: .ipv6, prefix: "::/0", gateway: nil,
+                                          interface: tunnel, scoped: false)
+                let occupants = input.existingRoutes.filter { $0.slot == candidate.slot }
+                directDefault = occupants == [candidate] && !unusableSlots.contains(candidate.slot) ? candidate : nil
+            } else {
+                directDefault = nil
+            }
             let repairs: [RouteSpec]
-            if allowedRepairs.contains(family), !input.blockedFamilies.contains(family), let path = paths[family] {
+            if directDefault == nil, allowedRepairs.contains(family), !input.blockedFamilies.contains(family),
+               let path = paths[family] {
                 repairs = [path.defaultRoute(scoped: false)]
             } else {
                 repairs = []
             }
             let requiredNormalDefault: [RouteSpec]
-            if canPrepareFamily || checkingSelection, let path = paths[family] {
+            if let directDefault {
+                requiredNormalDefault = [directDefault]
+            } else if canPrepareFamily || checkingSelection, let path = paths[family] {
                 requiredNormalDefault = [path.defaultRoute(scoped: false)]
             } else {
                 requiredNormalDefault = []
@@ -346,8 +367,8 @@ enum RoutePolicy {
                 }
             }
 
-            // Observing a valid physical default remains a prerequisite for
-            // activation even when automatic repair is paused by a retry cap.
+            // The normal default and the scoped physical path must both be
+            // observed even if automatic repair is paused by a retry cap.
             let prereqs = unique(scopedDefaults + repairs + requiredNormalDefault)
             let prereqsReady = canPrepareFamily && !isConflicted && prereqs.allSatisfy { route in
                 usableObserved.contains(route) && !unusableSlots.contains(route.slot)

@@ -1,3 +1,17 @@
+# Trayscale v2.5.3 validation
+
+## Physical handoff
+
+A Wi-Fi connection with IPv4 only switched to an iPhone USB connection with IPv4 and IPv6. Both public IP probes succeeded on the initial USB connection. With an Exit Node already selected, the stock daemon retained a static, direct IPv6 default on the active tunnel. Version 2.5.2 reported a conflict and failed to prepare the scoped IPv6 path. The new tests reproduce this handoff, check the kernel link index and exercise failure, deselection and reverse handoff paths.
+
+## Additional v2.5.2 live checks
+
+- A Mac slept for 35 seconds and woke using a one-time scheduled alarm. Kernel sleep and wake timestamps and the helper's IOKit notification confirmed the transition. The app, daemon and helper processes survived. The event stream and inbox poll reopened, the helper returned to ready, public IPv4 worked, and the original configuration was restored.
+- A private test network connected a macOS userspace daemon and a separate ARM64 Linux VM. The app's actual file selection, send, manual receive and automatic receive code ran against a real Tailscale socket. The Linux guest used the official CLI. No production device tags or account policies changed.
+- SHA-256 matched in both directions for a zero-byte file, a text file with a Korean filename and spaces, and a 2 MiB plus 271 byte binary. An independent 512 KiB guest file also matched. A pre-existing file survived a name collision. Two successive batches of three files drained automatically, including a batch addressed using the peer's Tailscale IPv6 address.
+
+---
+
 # Trayscale v2.5.2 validation
 
 Verified on an Apple Silicon Mac running macOS 27.3 with the open-source Tailscale CLI 1.106.7. All addresses and device identifiers are omitted.
