@@ -675,20 +675,37 @@ private final class MacRoutingAdapter {
         return result
     }
 
-    private func readAPI<T: Decodable>(_ path: String, as type: T.Type) throws -> T {
+    static let daemonQueryMaxSeconds: TimeInterval = 2.5
+    static let daemonQueryMinSeconds: TimeInterval = 0.2
+
+    // Per-request LocalAPI time budget. With a deadline (an active daemon-failure
+    // grace window), each request is cut short at the deadline so the grace hold
+    // is not extended by a full query timeout. nil means no time is left.
+    static func daemonQueryBudget(now: TimeInterval, deadline: TimeInterval?) -> TimeInterval? {
+        guard let deadline else { return daemonQueryMaxSeconds }
+        let budget = min(daemonQueryMaxSeconds, deadline - now)
+        return budget >= daemonQueryMinSeconds ? budget : nil
+    }
+
+    private func readAPI<T: Decodable>(_ path: String, as type: T.Type, deadline: TimeInterval?) throws -> T {
         try SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)
+        guard let budget = Self.daemonQueryBudget(now: ProcessInfo.processInfo.systemUptime, deadline: deadline) else {
+            throw HelperFailure.invalid("The daemon did not respond within the route hold window.")
+        }
         let result = try command("/usr/bin/curl", ["--disable", "--noproxy", "*", "--silent", "--show-error", "--fail",
-            "--http1.1", "--unix-socket", configuration.tailscaleSocket, "--connect-timeout", "1", "--max-time", "2.5",
-            "http://local-tailscaled.sock" + path], timeout: 3.5)
+            "--http1.1", "--unix-socket", configuration.tailscaleSocket, "--connect-timeout", "1",
+            "--max-time", String(format: "%.2f", budget),
+            "http://local-tailscaled.sock" + path], timeout: budget + 1)
         do { return try JSONDecoder().decode(type, from: Data(result.stdout.utf8)) }
         catch { throw HelperFailure.invalid("The daemon response is not supported; managed routes will be withdrawn.") }
     }
 
-    func daemon(generation: () -> UInt64) throws -> DaemonObservation {
+    // `deadline` (systemUptime) bounds the whole observation during a failure grace window.
+    func daemon(generation: () -> UInt64, deadline: TimeInterval? = nil) throws -> DaemonObservation {
         for _ in 0..<2 {
             let before = generation()
-            let status = try readAPI("/localapi/v0/status", as: HelperDaemonStatus.self)
-            let prefs = try readAPI("/localapi/v0/prefs", as: DaemonPreferences.self)
+            let status = try readAPI("/localapi/v0/status", as: HelperDaemonStatus.self, deadline: deadline)
+            let prefs = try readAPI("/localapi/v0/prefs", as: DaemonPreferences.self, deadline: deadline)
             guard prefs.wantRunning != nil else {
                 throw HelperFailure.invalid("The daemon preferences schema is not supported; managed routes will be withdrawn.")
             }
@@ -973,8 +990,10 @@ private final class RouteController {
         var daemonError: String?
         let initialDaemonGen = currentDaemonEventGeneration()
         if !cleanupOnly {
+            // While a failure episode is open, cut retries off at the grace deadline.
+            let graceDeadline = daemonFailureSince.map { $0 + Self.daemonGraceSeconds }
             do {
-                daemon = try adapter.daemon(generation: currentDaemonEventGeneration)
+                daemon = try adapter.daemon(generation: currentDaemonEventGeneration, deadline: graceDeadline)
                 daemonFailureSince = nil
             } catch {
                 daemonError = error.localizedDescription
@@ -987,7 +1006,9 @@ private final class RouteController {
         let nowWall = Date().timeIntervalSince1970
         let nowUptime = ProcessInfo.processInfo.systemUptime
         if !cleanupOnly, daemon == nil, daemonError != nil {
-            if daemonFailureSince == nil { daemonFailureSince = nowUptime }
+            // Count the grace window from when the failing observation began, not
+            // from when its (up to 2.5 s) query timed out.
+            if daemonFailureSince == nil { daemonFailureSince = started }
             let elapsed = nowUptime - (daemonFailureSince ?? nowUptime)
             if let liveInterfaces = try? interfaceAddresses(),
                Self.shouldHoldOnDaemonFailure(enabled: state.0, ownedRoutes: journal.ownedRoutes,
@@ -1631,6 +1652,15 @@ private func helperSelfTest() throws {
           !RouteController.shouldHoldOnDaemonFailure(enabled: true, ownedRoutes: [split], interfaces: [], elapsed: 0.5, grace: 3.0),
           !RouteController.shouldHoldOnDaemonFailure(enabled: false, ownedRoutes: [split], interfaces: liveTun, elapsed: 0.5, grace: 3.0) else {
         throw HelperFailure.invalid("Daemon transient failure grace check failed.")
+    }
+    // Queries inside a grace window are cut short at its deadline so the hold
+    // stays close to daemonGraceSeconds instead of grace + a full query timeout.
+    guard MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: nil) == MacRoutingAdapter.daemonQueryMaxSeconds,
+          MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 110) == MacRoutingAdapter.daemonQueryMaxSeconds,
+          MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 101) == 1,
+          MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 100.1) == nil,
+          MacRoutingAdapter.daemonQueryBudget(now: 100, deadline: 99) == nil else {
+        throw HelperFailure.invalid("Daemon query budget check failed.")
     }
 
     // Verify real macOS /var/run parent traversal (0775 root:daemon) succeeds for both socket locations.
