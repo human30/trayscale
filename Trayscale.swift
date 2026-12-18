@@ -33,6 +33,13 @@ private struct PingTarget {
     let ip: String
 }
 
+// AppKit asks for the contents of a device's submenu when it opens. Keep
+// the snapshot on the submenu so a background refresh cannot retarget it.
+private final class DeviceMenu: NSMenu {
+    var peer: PeerInfo?
+    var isOwn = false
+}
+
 private enum MenuBarIconState {
     case disconnected
     case connected
@@ -468,7 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.messageText = "Legacy TailscaleTray Is Running"
             alert.informativeText = "Quit TailscaleTray from its menu bar icon, then reopen Trayscale so the two apps do not access the same Taildrop inbox simultaneously."
             alert.runModal()
-            legacy.activate(options: [.activateIgnoringOtherApps])
+            legacy.activate(options: [])
             NSApp.terminate(nil)
             return
         }
@@ -481,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 alert.informativeText = "Please quit the running app from its menu and relaunch this one. Only one instance may run at a time so two apps do not access the same inbox simultaneously."
                 alert.runModal()
             }
-            existing.activate(options: [.activateIgnoringOtherApps])
+            existing.activate(options: [])
             NSApp.terminate(nil)
             return
         }
@@ -730,8 +737,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func notify(_ title: String, _ message: String, system: Bool = true) {
         guard !terminating else { return }
-        // Diagnostic logs contain the operation title only, never file paths, URLs or CLI output.
-        logger.info("\(title, privacy: .public)")
+        // Titles may contain a device name. Keep it private in unified logs.
+        logger.info("\(title, privacy: .private)")
         lastNotice = RecentNotice(title: title, message: String(message.prefix(4000)), date: Date())
         if system { notifier?.post(title: title, message: message) }
     }
@@ -848,7 +855,7 @@ private extension AppDelegate {
         let issue = item("Open GitHub Issue #1650…", #selector(openExitNodeIssue), enabled: true)
         issue.toolTip = "Using an Exit Node as a client is not officially supported on open-source macOS tailscaled (#1650). Clearing the Exit Node may drop the default route (#21395)."
         routingMenu.addItem(issue)
-        appendRoot("Managed Exit Routing · \(routingShortStatus)", submenu: routingMenu, to: menu,
+        appendRoot("Managed Exit Routing · \(routingShortStatus)", submenu: routingMenu, to: menu, symbol: "point.3.connected.trianglepath.dotted",
                    toolTip: "Managed Exit Routing helper for open-source macOS tailscaled (#1650 / #21395).")
     }
 
@@ -951,7 +958,7 @@ private extension AppDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Install the Routing Helper Once"
-            alert.informativeText = "Review the bundled script (preferring an /Applications or Homebrew install) before running this command in Terminal with administrator permission. It installs a separate routing service for your user. Then enable it in Trayscale → Exit Node → Experimental Fix (Issue #1650). The Tailscale daemon remains the official upstream build."
+            alert.informativeText = "Review the bundled script before running this command in Terminal with administrator permission. It installs a separate routing service for your user. Then choose Exit Node → Managed Exit Routing → Enable Managed Exit Routing. The Tailscale daemon stays unchanged."
             let commandField = NSTextField(wrappingLabelWithString: command)
             commandField.isSelectable = true
             commandField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -987,17 +994,17 @@ private extension AppDelegate {
         updateIcon()
     }
 
-    func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true) -> NSMenuItem {
+    func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true, symbol: String? = nil) -> NSMenuItem {
         let result = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        if let symbol { result.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         result.target = self
         result.isEnabled = enabled && action != nil
         return result
     }
 
-    func appendRoot(_ title: String, submenu: NSMenu, to menu: NSMenu,
+    func appendRoot(_ title: String, submenu: NSMenu, to menu: NSMenu, symbol: String? = nil,
                     action: Selector? = nil, representedObject: Any? = nil, toolTip: String? = nil) {
-        let root = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        if action != nil { root.target = self }
+        let root = item(title, action, symbol: symbol)
         root.representedObject = representedObject
         root.toolTip = toolTip
         root.submenu = submenu
@@ -1007,13 +1014,16 @@ private extension AppDelegate {
 
     func populateMainMenu(_ menu: NSMenu) {
         menu.removeAllItems()
-        let ip = status?.selfNode?.ipv4Address ?? status?.selfNode?.tailscaleIPs?.first ?? "-"
+        let ip = status?.selfNode?.primaryAddress
         let headline: String
         if !daemonReachable { headline = statusRefresh.inFlight ? "Checking Tailscale status…" : "Unable to connect to tailscaled" }
-        else { headline = running ? "Connected · \(ip)" : "Disconnected · \(status?.backendState ?? "Unknown")" }
-        menu.addItem(item(headline))
+        else { headline = running ? "Connected" + (ip.map { " · \($0)" } ?? "") : "Disconnected · \(status?.backendState ?? "Unknown")" }
+        let stateSymbol = daemonReachable && running ? "checkmark.circle.fill" :
+            (!daemonReachable && statusRefresh.inFlight ? "ellipsis.circle" : "minus.circle")
+        menu.addItem(item(headline, symbol: stateSymbol))
         let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : "Updating settings…",
-                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight)
+                          #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight,
+                          symbol: "power")
         menu.addItem(toggle)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
@@ -1027,7 +1037,7 @@ private extension AppDelegate {
                 entry.toolTip = warning
                 healthMenu.addItem(entry)
             }
-            appendRoot("Health Warnings (\(warnings.count))", submenu: healthMenu, to: menu)
+            appendRoot("Health Warnings (\(warnings.count))", submenu: healthMenu, to: menu, symbol: "exclamationmark.triangle")
         }
         menu.addItem(.separator())
 
@@ -1087,8 +1097,9 @@ private extension AppDelegate {
             exitMenu.addItem(.separator())
             exitMenu.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
                                   #selector(verifyEgressIP), enabled: !egressCheckInFlight))
-            var exitRootTitle = active.map { "Exit Node Selected: \(cleanLabel($0.displayName))" } ??
-                (preferences?.hasExitNode == true ? "Exit Node: Selected" : "Exit Node: None")
+            let exitName = active.map { cleanLabel($0.displayName) } ??
+                (preferences?.hasExitNode == true ? "Selected" : (prefsReady ? "None" : "Unknown"))
+            var exitRootTitle = "Exit Node · \(exitName)"
             if routingSnapshotIsFresh && routingStatus?.phase == "conflict" {
                 exitRootTitle += " · Route Conflict"
             } else if routingSnapshotIsFresh,
@@ -1097,7 +1108,8 @@ private extension AppDelegate {
                       helperVersion != appVersion {
                 exitRootTitle += " · Helper Update"
             }
-            appendRoot(exitRootTitle, submenu: exitMenu, to: menu)
+            appendRoot(exitRootTitle, submenu: exitMenu, to: menu, symbol: "arrow.up.right.circle")
+            menu.addItem(.separator())
 
             let sendMenu = NSMenu()
             sendMenu.autoenablesItems = false
@@ -1109,21 +1121,21 @@ private extension AppDelegate {
                 entry.toolTip = reason ?? peer.primaryAddress
                 sendMenu.addItem(entry)
             }
-            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu)
-            menu.addItem(.separator())
+            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu, symbol: "paperplane")
         } else {
             appendRoutingMenu(to: menu)
             menu.addItem(.separator())
         }
 
-        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive))
+        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive), symbol: "arrow.down.circle")
         auto.state = autoReceiveEnabled ? .on : .off
         menu.addItem(auto)
         menu.addItem(item(receiveToken == nil ? "Check Inbox Now" : "Receiving · Check Again When Done",
-                          #selector(receiveNow), enabled: daemonReachable && running))
-        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil))
-        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory)))
+                          #selector(receiveNow), enabled: daemonReachable && running, symbol: "tray"))
+        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory), symbol: "folder"))
         menu.items.last?.toolTip = downloadDirectory.path
+        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil,
+                          symbol: "folder.badge.gearshape"))
         if !sends.isEmpty || receiveToken != nil {
             let transfers = NSMenu()
             transfers.autoenablesItems = false
@@ -1139,17 +1151,19 @@ private extension AppDelegate {
         if daemonReachable {
             appendSettingsAndAccountsMenu(to: menu)
         }
-        menu.addItem(item("Open Admin Console…", #selector(openAdminConsole)))
+        menu.addItem(item("Open Admin Console…", #selector(openAdminConsole), symbol: "safari"))
         menu.addItem(.separator())
-        menu.addItem(item("Refresh Status", #selector(refreshNow), enabled: !statusRefresh.inFlight))
-        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher)))
+        let refresh = item("Refresh Status", #selector(refreshNow), symbol: "arrow.clockwise")
+        refresh.keyEquivalent = "r"
+        menu.addItem(refresh)
+        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher), symbol: "waveform.path.ecg"))
         if statusError != nil || watchError != nil || lastInboxError != nil || preferenceError != nil || (managedRoutingEnabled && routingError != nil) {
-            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics)))
+            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics), symbol: "exclamationmark.triangle"))
         } else {
-            menu.addItem(item("Installation Info…", #selector(showDiagnostics)))
+            menu.addItem(item("Installation Info…", #selector(showDiagnostics), symbol: "info.circle"))
         }
         if let notice = lastNotice {
-            menu.addItem(item("Last Notice: \(cleanLabel(notice.title))", #selector(showLastNotice)))
+            menu.addItem(item("Last Notice · \(cleanLabel(notice.title))", #selector(showLastNotice), symbol: "bell"))
         }
         menu.addItem(.separator())
         let quit = item("Quit Trayscale", #selector(quitApp))
@@ -1190,12 +1204,11 @@ private extension AppDelegate {
         sub.addItem(.separator())
         sub.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
                          #selector(verifyEgressIP), enabled: !egressCheckInFlight))
-        let addrSuffix = selfNode.ipv4Address.map { " (\($0))" } ?? ""
-        let copyAction: Selector? = selfNode.ipv4Address != nil ? #selector(copyMenuValue(_:)) : nil
-        let copyPayload = selfNode.ipv4Address.map { CopyPayload(label: "\(selfNode.displayName) IPv4", value: $0) }
-        appendRoot("This Device: \(cleanLabel(selfNode.displayName))\(addrSuffix)", submenu: sub, to: menu,
+        let copyAction: Selector? = selfNode.primaryAddress != nil ? #selector(copyMenuValue(_:)) : nil
+        let copyPayload = selfNode.primaryAddress.map { CopyPayload(label: "Tailscale IP", value: $0) }
+        appendRoot("This Device · \(cleanLabel(selfNode.displayName))", submenu: sub, to: menu, symbol: "desktopcomputer",
                    action: copyAction, representedObject: copyPayload,
-                   toolTip: selfNode.ipv4Address.map { "Click to copy \($0)" })
+                   toolTip: selfNode.primaryAddress.map { "Click to copy \($0)" })
     }
 
     func appendNetworkDevicesMenu(to menu: NSMenu) {
@@ -1217,12 +1230,32 @@ private extension AppDelegate {
                 for peer in otherPeers { appendDeviceSubmenu(peer, isOwn: false, to: devicesMenu) }
             }
         }
-        appendRoot("Network Devices (\(onlineCount)/\(allPeers.count) online)", submenu: devicesMenu, to: menu)
+        appendRoot("Network Devices · \(onlineCount)/\(allPeers.count) online", submenu: devicesMenu, to: menu, symbol: "network")
     }
 
     func appendDeviceSubmenu(_ peer: PeerInfo, isOwn: Bool, to menu: NSMenu) {
-        let sub = NSMenu()
+        let sub = DeviceMenu()
+        sub.peer = peer
+        sub.isOwn = isOwn
         sub.autoenablesItems = false
+        sub.delegate = self
+        let bullet = peer.online == true ? "●" : "○"
+        let v4 = peer.ipv4Address
+        let addrSuffix = v4.map { " · \($0)" } ?? ""
+        let exitBadge = peer.exitNode == true ? " [Exit]" : ""
+        let quickCopyIP = v4 ?? peer.ipv6Address
+        let copyAction: Selector? = quickCopyIP != nil ? #selector(copyMenuValue(_:)) : nil
+        let copyPayload = quickCopyIP.map {
+            CopyPayload(label: "\(peer.displayName) \(v4 != nil ? "IPv4" : "IPv6")", value: $0)
+        }
+        appendRoot("\(bullet) \(cleanLabel(peer.displayName))\(addrSuffix)\(exitBadge)", submenu: sub, to: menu,
+                   action: copyAction, representedObject: copyPayload,
+                   toolTip: quickCopyIP.map { "Click to copy \($0)" })
+    }
+
+    func populateDeviceMenu(_ sub: DeviceMenu) {
+        guard let peer = sub.peer else { return }
+        sub.removeAllItems()
         sub.addItem(item(cleanLabel(peer.connectionSummary)))
         if let traffic = peer.trafficSummary {
             sub.addItem(item("Traffic: \(traffic)"))
@@ -1259,42 +1292,31 @@ private extension AppDelegate {
             sshItem.toolTip = url.absoluteString
             sub.addItem(sshItem)
         }
-        if isOwn {
+        if sub.isOwn {
             let reason = peer.sendUnavailableReason
             let sendItem = item("Send Files via Taildrop…", #selector(selectFiles(_:)), enabled: reason == nil)
             sendItem.representedObject = peer.transferTarget
             sendItem.toolTip = reason ?? "Send files to \(peer.displayName)"
             sub.addItem(sendItem)
         }
-        let bullet = peer.online == true ? "●" : "○"
-        let addrSuffix = peer.ipv4Address.map { " · \($0)" } ?? ""
-        let exitBadge = peer.exitNode == true ? " [Exit]" : ""
-        let quickCopyIP = peer.ipv4Address ?? peer.ipv6Address
-        let copyAction: Selector? = quickCopyIP != nil ? #selector(copyMenuValue(_:)) : nil
-        let copyPayload = quickCopyIP.map {
-            CopyPayload(label: "\(peer.displayName) \(peer.ipv4Address != nil ? "IPv4" : "IPv6")", value: $0)
-        }
-        appendRoot("\(bullet) \(cleanLabel(peer.displayName))\(addrSuffix)\(exitBadge)", submenu: sub, to: menu,
-                   action: copyAction, representedObject: copyPayload,
-                   toolTip: quickCopyIP.map { "Click to copy \($0)" })
     }
 
     func appendSettingsAndAccountsMenu(to menu: NSMenu) {
         let settingsMenu = NSMenu()
         settingsMenu.autoenablesItems = false
         let busy = controlToken != nil || routingCommandInFlight
-        let routesItem = item("Accept Subnet Routes (--accept-routes)", #selector(toggleAcceptRoutes),
+        let routesItem = item("Accept Subnet Routes", #selector(toggleAcceptRoutes),
                               enabled: !busy && preferences?.routeAll != nil)
         routesItem.state = preferences?.routeAll == true ? .on : .off
         routesItem.toolTip = preferenceError ?? "Accept subnet routes advertised by other devices on your tailnet."
         settingsMenu.addItem(routesItem)
 
-        let dnsItem = item("Use Tailscale DNS (--accept-dns)", #selector(toggleAcceptDNS),
+        let dnsItem = item("Use Tailscale DNS", #selector(toggleAcceptDNS),
                            enabled: !busy && preferences?.corpDNS != nil)
         dnsItem.state = preferences?.corpDNS == true ? .on : .off
         dnsItem.toolTip = preferenceError ?? "Use MagicDNS and tailnet DNS settings."
         settingsMenu.addItem(dnsItem)
-        appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu)
+        appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu, symbol: "gearshape")
 
         if !profiles.isEmpty {
             let acctMenu = NSMenu()
@@ -1309,7 +1331,7 @@ private extension AppDelegate {
                 acctMenu.addItem(entry)
             }
             let currentLabel = profiles.first(where: { $0.id == currentProfileID })?.displayLabel ?? "Accounts"
-            appendRoot("Account: \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu)
+            appendRoot("Account · \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu, symbol: "person.crop.circle")
         }
     }
 
@@ -1325,6 +1347,7 @@ private extension AppDelegate {
 
     @objc func refreshNow() {
         lastProfileRefresh = nil
+        statusRefresh.invalidate()
         refreshStatus()
         refreshRoutingHelper(force: true)
     }
@@ -2015,6 +2038,7 @@ private enum FileSelectionValidator {
 extension AppDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === mainMenu { populateMainMenu(menu) }
+        else if let device = menu as? DeviceMenu { populateDeviceMenu(device) }
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -2023,6 +2047,24 @@ extension AppDelegate {
     }
 }
 
+#if TRAYSCALE_MENU_TESTS
+extension AppDelegate {
+    // Exercise the real menu without registering a status item, launching
+    // background services or requesting notification permission.
+    func fixtureMenu(status: TailscaleStatus?, preferences: DaemonPreferences?,
+                     routing: RouteHelperStatus, refreshing: Bool = false) -> NSMenu {
+        self.status = status
+        self.preferences = preferences
+        self.routingStatus = routing
+        daemonReachable = status != nil
+        running = status?.backendState == "Running"
+        if refreshing { _ = statusRefresh.begin() }
+        mainMenu.autoenablesItems = false
+        menuNeedsUpdate(mainMenu)
+        return mainMenu
+    }
+}
+#else
 @main
 @MainActor
 struct TrayscaleMain {
@@ -2034,3 +2076,4 @@ struct TrayscaleMain {
         withExtendedLifetime(delegate) { app.run() }
     }
 }
+#endif

@@ -37,6 +37,12 @@ fi
     "$ROOT_DIR/tests/RoutePolicyTests.swift" -o "$TEST_DIR/RoutePolicyTests"
 "$TEST_DIR/RoutePolicyTests"
 if [ "$(uname -s)" = Darwin ]; then
+    "${SWIFT_COMPILER[@]}" -swift-version 5 -parse-as-library -D TRAYSCALE_MENU_TESTS \
+        -framework Cocoa -framework UserNotifications \
+        "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" \
+        "$ROOT_DIR/RouteHelperProtocol.swift" "$ROOT_DIR/RouteHelperClient.swift" \
+        "$ROOT_DIR/tests/MenuTests.swift" -o "$TEST_DIR/MenuTests"
+    "$TEST_DIR/MenuTests"
     "${SWIFT_COMPILER[@]}" -swift-version 5 -parse-as-library \
         -framework SystemConfiguration -framework IOKit \
         "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
