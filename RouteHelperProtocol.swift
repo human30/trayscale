@@ -24,6 +24,10 @@ struct RouteHelperStatus: Codable {
     var physicalInterface: String?
     var ipv4Active: Bool = false
     var ipv6Active: Bool = false
+    var physicalIPv6Observed: Bool? = nil
+    var ipv6Conflict: Bool? = nil
+    var tailscaleDefaultResolverObserved: Bool? = nil
+    var dnsAdvisory: String? = nil
     var updatedAt: TimeInterval = Date().timeIntervalSince1970
 }
 

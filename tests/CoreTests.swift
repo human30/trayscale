@@ -180,6 +180,42 @@ struct CoreTests {
         let late = closingExecutor.run(executable: executable, arguments: ["--fixture-wait"], timeout: 1)
         expect(late.cancelled, "queued work cannot launch after final shutdown")
 
+        // New v2.5.0 network, peer, ping, profile, and timeout checks.
+        expect(TailscaleNetworkHelpers.isValidIP("100.100.20.0") && TailscaleNetworkHelpers.isValidIP("fd7a:115c:a1e0::1")
+               && !TailscaleNetworkHelpers.isValidIP("100.100.20.0;rm -rf /"),
+               "IP validation accepts IPv4/IPv6 and rejects shell metacharacters")
+        expect(TailscaleNetworkHelpers.extractHost(from: "132.145.88.53:41641") == "132.145.88.53"
+               && TailscaleNetworkHelpers.extractHost(from: "[2001:db8::1]:41641") == "2001:db8::1",
+               "endpoint host extraction handles IPv4 and bracketed IPv6")
+        expect(TailscaleNetworkHelpers.isPublicIP("132.145.88.53") && !TailscaleNetworkHelpers.isPublicIP("192.168.0.4")
+               && !TailscaleNetworkHelpers.isPublicIP("100.100.20.0") && !TailscaleNetworkHelpers.isPublicIP("10.0.0.1")
+               && TailscaleNetworkHelpers.isPublicIP("2606:4700:4700::1111") && !TailscaleNetworkHelpers.isPublicIP("fd7a:115c:a1e0::1"),
+               "public IP classification excludes RFC1918, CGNAT, and ULA ranges")
+        expect(TailscaleNetworkHelpers.isValidProfileID("7f7b") && !TailscaleNetworkHelpers.isValidProfileID("7f7b;id"),
+               "profile ID validator rejects unsafe characters")
+
+        let richPeerJSON = #"{"ID":"node-1","HostName":"box","DNSName":"box.tail.ts.net.","OS":"linux","TailscaleIPs":["100.100.1.0","fd7a:115c:a1e0::1"],"CurAddr":"132.145.88.53:41641","Addrs":["192.168.1.5:41641","132.145.88.53:41641"],"Relay":"tok","Online":true,"RxBytes":2048,"TxBytes":4096}"#
+        let richPeer = try JSONDecoder().decode(PeerInfo.self, from: Data(richPeerJSON.utf8))
+        expect(richPeer.ipv4Address == "100.100.1.0" && richPeer.ipv6Address == "fd7a:115c:a1e0::1"
+               && richPeer.magicDNSName == "box.tail.ts.net" && richPeer.publicIP == "132.145.88.53"
+               && richPeer.isSSHCapable && richPeer.sshTarget == "box.tail.ts.net"
+               && richPeer.connectionSummary.contains("Direct (132.145.88.53:41641)")
+               && richPeer.trafficSummary == "Rx 2.0 KB · Tx 4.0 KB",
+               "rich peer metadata decodes IPv4, IPv6, MagicDNS, Public IP, SSH, and traffic")
+
+        let directPing = try JSONDecoder().decode(PingResult.self, from: Data(#"{"LatencySeconds":0.0124,"Endpoint":"132.145.88.53:41641"}"#.utf8))
+        expect(directPing.formattedSummary == "12.4 ms · Direct (132.145.88.53:41641)", "direct ping summary formats cleanly")
+        let derpPing = try JSONDecoder().decode(PingResult.self, from: Data(#"{"LatencySeconds":0.0368,"DERPRegionCode":"tok"}"#.utf8))
+        expect(derpPing.formattedSummary == "36.8 ms · DERP (tok)", "DERP ping summary formats cleanly")
+
+        let profJSON = #"[{"ID":"7f7b","Name":"acct","NetworkProfile":{"DisplayName":"example.github"},"UserProfile":{"LoginName":"me@example"}}]"#
+        let profs = try JSONDecoder().decode([TailscaleProfile].self, from: Data(profJSON.utf8))
+        expect(profs.count == 1 && profs[0].displayLabel == "me@example (example.github)", "profile model decodes cleanly")
+
+        let curlTimeout = CommandResult(exitCode: 28, stdout: "", stderr: "timed out", timedOut: false, cancelled: false, outputTruncated: false)
+        let normalErr = CommandResult(exitCode: 1, stdout: "", stderr: "err", timedOut: false, cancelled: false, outputTruncated: false)
+        expect(curlTimeout.isTransientTimeout && !normalErr.isTransientTimeout, "curl exit code 28 is detected as transient timeout")
+
         print("\n\(failures == 0 ? "All core checks passed." : "\(failures) checks failed.")")
         exit(failures == 0 ? 0 : 1)
     }

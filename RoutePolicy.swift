@@ -14,6 +14,12 @@ enum RouteFamily: String, Codable, CaseIterable, Hashable {
     }
 }
 
+struct RouteSlot: Hashable {
+    let family: RouteFamily
+    let prefix: String
+    let scopedInterface: String?
+}
+
 struct RouteSpec: Hashable, Codable {
     let family: RouteFamily
     let prefix: String
@@ -51,7 +57,7 @@ struct RouteSpec: Hashable, Codable {
         isSplit || (isDefault && scoped && gateway != nil)
     }
 
-    fileprivate var slot: RouteSlot {
+    var slot: RouteSlot {
         RouteSlot(family: family, prefix: prefix, scopedInterface: scoped ? interface : nil)
     }
 
@@ -75,12 +81,6 @@ struct RouteSpec: Hashable, Codable {
         // Other OS routes remain observable but never become desired routes.
         return prefix
     }
-}
-
-private struct RouteSlot: Hashable {
-    let family: RouteFamily
-    let prefix: String
-    let scopedInterface: String?
 }
 
 struct PhysicalPath: Hashable, Codable {
@@ -141,17 +141,27 @@ struct RoutePolicyInput {
     // CURRENT validated SystemConfiguration paths only. Cached paths must not
     // be passed here after a network transition or when no network is present.
     let physicalPaths: [PhysicalPath]
+    // Usable live routes (RTF_UP, non-blackhole, non-reject).
     let existingRoutes: [RouteSpec]
+    // Unusable routes occupying managed slots (e.g. BLACKHOLE, REJECT, down,
+    // or unrecognized gateway). They block borrowing/activation/repair and are
+    // never claimed or deleted.
+    let unusableRoutes: [RouteSpec]
     let ownedRoutes: [RouteSpec]
     // Historical context may help diagnostics, but never authorizes a repair.
     let previousPhysicalPaths: [PhysicalPath]
     let repairPhysicalDefault: Bool
+    // Optional per-family repair gate. nil uses `repairPhysicalDefault` for all families.
+    let repairFamilies: Set<RouteFamily>?
+    // Families temporarily paused by the adapter after repeated mutation failures.
+    let blockedFamilies: Set<RouteFamily>
 
     init(enabled: Bool, daemonRunning: Bool, exitNodeSelected: Bool,
          tailscaleInterface: String?, physicalPaths: [PhysicalPath],
          existingRoutes: [RouteSpec], ownedRoutes: [RouteSpec],
          previousPhysicalPaths: [PhysicalPath] = [], repairPhysicalDefault: Bool = false,
-         exitNodeAllowsIPv6: Bool = true) {
+         exitNodeAllowsIPv6: Bool = true, unusableRoutes: [RouteSpec] = [],
+         repairFamilies: Set<RouteFamily>? = nil, blockedFamilies: Set<RouteFamily> = []) {
         self.enabled = enabled
         self.daemonRunning = daemonRunning
         self.exitNodeSelected = exitNodeSelected
@@ -159,9 +169,12 @@ struct RoutePolicyInput {
         self.tailscaleInterface = tailscaleInterface
         self.physicalPaths = physicalPaths
         self.existingRoutes = existingRoutes
+        self.unusableRoutes = unusableRoutes
         self.ownedRoutes = ownedRoutes
         self.previousPhysicalPaths = previousPhysicalPaths
         self.repairPhysicalDefault = repairPhysicalDefault
+        self.repairFamilies = repairFamilies
+        self.blockedFamilies = blockedFamilies
     }
 }
 
@@ -175,6 +188,8 @@ struct RoutePlan {
     let borrowedRoutes: [RouteSpec]
     let desiredRoutes: [RouteSpec]
     let effectiveFamilies: [RouteFamily]
+    let conflictedFamilies: [RouteFamily]
+    let physicalFamilies: [RouteFamily]
     let issues: [String]
 
     var ipv6Active: Bool { effectiveFamilies.contains(.ipv6) }
@@ -183,10 +198,15 @@ struct RoutePlan {
 enum RoutePolicy {
     static func plan(input: RoutePolicyInput) -> RoutePlan {
         let existing = unique(input.existingRoutes)
-        let observed = Set(existing)
-        // A missing or externally replaced route is no longer ours. Restrict
-        // the ledger to the two managed route classes even when reading a journal.
-        let retained = unique(input.ownedRoutes.filter { $0.mayBeManaged && observed.contains($0) })
+        let unusable = unique(input.unusableRoutes)
+        let usableObserved = Set(existing)
+        let unusableSlots = Set(unusable.map(\.slot))
+
+        // A missing, unusable, or externally replaced route is no longer ours.
+        // Restrict the ledger to the two managed route classes even when reading a journal.
+        let retained = unique(input.ownedRoutes.filter {
+            $0.mayBeManaged && usableObserved.contains($0) && !unusableSlots.contains($0.slot)
+        })
         let owned = Set(retained)
         var issues: [String] = []
         var paths: [RouteFamily: PhysicalPath] = [:]
@@ -211,7 +231,8 @@ enum RoutePolicy {
 
         let tun = input.tailscaleInterface.flatMap { validTailscaleInterface($0) ? $0 : nil }
         let requested = input.enabled && input.daemonRunning && input.exitNodeSelected
-        let canPrepare = requested && tun != nil && paths[.ipv4] != nil
+        // IPv4 underlay remains the overall session prerequisite.
+        let sessionCanPrepare = requested && tun != nil && paths[.ipv4] != nil
         if input.enabled {
             if !input.daemonRunning { issues.append("Waiting for the Tailscale daemon to be running.") }
             else if !input.exitNodeSelected { issues.append("Waiting for an Exit Node selection.") }
@@ -219,104 +240,206 @@ enum RoutePolicy {
             else if paths[.ipv4] == nil { issues.append("Waiting for a current physical IPv4 gateway; stale gateways will not be restored.") }
         }
 
-        let orderedPaths = RouteFamily.allCases.compactMap { paths[$0] }
-        let exitPaths = orderedPaths.filter { $0.family == .ipv4 || input.exitNodeAllowsIPv6 }
-        let scopedDefaults = canPrepare ? exitPaths.map { $0.defaultRoute(scoped: true) } : []
-        let splits: [RouteSpec]
-        if canPrepare, let tunnel = tun {
-            splits = exitPaths.flatMap { path in
-                path.family.splitPrefixes.map {
-                    RouteSpec(family: path.family, prefix: $0, gateway: nil, interface: tunnel, scoped: false)
+        let allowedRepairs = input.repairFamilies ?? (input.repairPhysicalDefault ? Set(RouteFamily.allCases) : [])
+
+        func usableOccupants(_ route: RouteSpec) -> [RouteSpec] {
+            existing.filter { $0.slot == route.slot }
+        }
+
+        func slotOccupied(_ route: RouteSpec) -> Bool {
+            !usableOccupants(route).isEmpty || unusableSlots.contains(route.slot)
+        }
+
+        func hasForeignConflict(_ route: RouteSpec) -> Bool {
+            if unusableSlots.contains(route.slot) { return true }
+            return usableOccupants(route).contains { $0 != route && !owned.contains($0) }
+        }
+
+        func tunnelDefaultOccupies(_ route: RouteSpec) -> Bool {
+            guard route.isDefault, !route.scoped, let tunnel = tun else { return false }
+            return (existing + unusable).contains {
+                $0.slot == route.slot && $0.interface == tunnel
+            }
+        }
+
+        // Evaluate desired routes, repairs, conflicts, prerequisites, and
+        // retirement independently per address family so IPv6 interference
+        // never tears down or blocks healthy IPv4 Exit Node routing.
+        var familyScopedDefaults: [RouteFamily: [RouteSpec]] = [:]
+        var familySplits: [RouteFamily: [RouteSpec]] = [:]
+        var familyDesired: [RouteFamily: [RouteSpec]] = [:]
+        var familyRepairs: [RouteFamily: [RouteSpec]] = [:]
+        var familyConflicted: [RouteFamily: Bool] = [:]
+        var familyPrereqsReady: [RouteFamily: Bool] = [:]
+        var familyRetire: [RouteFamily: [RouteSpec]] = [:]
+        var conflictMessages: [String] = []
+
+        for family in RouteFamily.allCases {
+            let canPrepareFamily: Bool
+            if family == .ipv4 {
+                canPrepareFamily = sessionCanPrepare && !input.blockedFamilies.contains(.ipv4)
+            } else {
+                canPrepareFamily = sessionCanPrepare && paths[.ipv6] != nil
+                    && input.exitNodeAllowsIPv6 && !input.blockedFamilies.contains(.ipv6)
+            }
+
+            let scopedDefaults: [RouteSpec]
+            let splits: [RouteSpec]
+            if canPrepareFamily, let path = paths[family], let tunnel = tun {
+                scopedDefaults = [path.defaultRoute(scoped: true)]
+                splits = family.splitPrefixes.map {
+                    RouteSpec(family: family, prefix: $0, gateway: nil, interface: tunnel, scoped: false)
+                }
+            } else {
+                scopedDefaults = []
+                splits = []
+            }
+            let desired = unique(scopedDefaults + splits)
+            let desiredSet = Set(desired)
+            let repairs: [RouteSpec]
+            if allowedRepairs.contains(family), !input.blockedFamilies.contains(family), let path = paths[family] {
+                repairs = [path.defaultRoute(scoped: false)]
+            } else {
+                repairs = []
+            }
+            let requiredNormalDefault: [RouteSpec]
+            if canPrepareFamily, let path = paths[family] {
+                requiredNormalDefault = [path.defaultRoute(scoped: false)]
+            } else {
+                requiredNormalDefault = []
+            }
+
+            let conflictTargets = unique(desired + repairs + requiredNormalDefault).filter { hasForeignConflict($0) }
+            let isConflicted = !conflictTargets.isEmpty
+            for target in conflictTargets {
+                if tunnelDefaultOccupies(target), let tunnel = tun {
+                    conflictMessages.append(
+                        "Unexpected tunnel default on \(tunnel) conflicts with \(target.family.rawValue) \(target.prefix). It will not be replaced."
+                    )
+                } else if unusableSlots.contains(target.slot) {
+                    conflictMessages.append(
+                        "An unusable or blocked route occupies \(target.family.rawValue) \(target.prefix)"
+                            + (target.scoped ? " scoped to \(target.interface)." : ".")
+                            + " It will not be replaced."
+                    )
+                } else {
+                    conflictMessages.append(
+                        "Existing unowned route conflicts with \(target.family.rawValue) \(target.prefix)"
+                            + (target.scoped ? " scoped to \(target.interface)." : ".")
+                            + " It will not be replaced."
+                    )
                 }
             }
+
+            // Observing a valid physical default remains a prerequisite for
+            // activation even when automatic repair is paused by a retry cap.
+            let prereqs = unique(scopedDefaults + repairs + requiredNormalDefault)
+            let prereqsReady = canPrepareFamily && !isConflicted && prereqs.allSatisfy { route in
+                usableObserved.contains(route) && !unusableSlots.contains(route.slot)
+                    && usableOccupants(route).allSatisfy { $0 == route }
+            }
+            let retire = retained.filter { $0.family == family && !desiredSet.contains($0) }
+
+            familyScopedDefaults[family] = scopedDefaults
+            familySplits[family] = splits
+            familyDesired[family] = desired
+            familyRepairs[family] = repairs
+            familyConflicted[family] = isConflicted
+            familyPrereqsReady[family] = prereqsReady
+            familyRetire[family] = retire
+        }
+
+        if sessionCanPrepare {
             if !input.exitNodeAllowsIPv6 {
                 issues.append("IPv4 only: the selected Exit Node does not advertise ::/0.")
             } else if paths[.ipv6] == nil {
                 issues.append("IPv4 only: no current trusted physical IPv6 gateway is available.")
             }
-        } else { splits = [] }
-        let desired = unique(scopedDefaults + splits)
-        let desiredSet = Set(desired)
-        let repairs = input.repairPhysicalDefault ? orderedPaths.map { $0.defaultRoute(scoped: false) } : []
+        }
+        issues = conflictMessages + issues
 
-        func occupants(_ route: RouteSpec) -> [RouteSpec] {
-            existing.filter { $0.slot == route.slot }
-        }
-
-        func foreignConflicts(_ route: RouteSpec) -> [RouteSpec] {
-            occupants(route).filter { $0 != route && !owned.contains($0) }
-        }
-
-        let conflictTargets = unique(desired + repairs).filter { !foreignConflicts($0).isEmpty }
-        issues = conflictTargets.map { target in
-            "Existing unowned route conflicts with \(target.family.rawValue) \(target.prefix)"
-                + (target.scoped ? " scoped to \(target.interface)." : ".")
-                + " It will not be replaced."
-        } + issues
-        let hasConflict = !conflictTargets.isEmpty
-
-        // The physical defaults must be observed, not just successfully planned,
-        // before either half-default is enabled. A global repair is optional,
-        // and is never later removed by this helper.
-        let prerequisites = scopedDefaults + repairs
-        let prerequisitesReady = canPrepare && prerequisites.allSatisfy { route in
-            observed.contains(route) && occupants(route).allSatisfy { $0 == route }
-        }
-        let retire = retained.filter { !desiredSet.contains($0) }
-        let retireSet = Set(retire)
-        let suspended = !canPrepare || !prerequisitesReady || hasConflict
-        let splitDeletes = retained.filter { $0.isSplit && (suspended || retireSet.contains($0)) }
-        let otherDeletes = retire.filter { !$0.isSplit }
-        // Restore an empty ordinary default slot while the more-specific halves
-        // still carry traffic. A foreign default occupies the slot and stays put.
-        var actions = repairs.filter { occupants($0).isEmpty }.map {
-            RouteAction(kind: .add, route: $0,
-                        reason: "Repair a missing physical default from the current SystemConfiguration path.",
-                        managedOwnership: false)
-        }
-        actions += unique(splitDeletes).map {
-            RouteAction(kind: .delete, route: $0,
-                        reason: suspended ? "Suspend owned split routing until the current physical path is ready."
-                            : "Remove an owned route for the previous tunnel.")
-        }
-        actions += unique(otherDeletes).map {
-            RouteAction(kind: .delete, route: $0, reason: "Remove an owned route for the previous physical path.")
-        }
-
-        if canPrepare && !hasConflict {
-            for route in scopedDefaults where occupants(route).isEmpty {
-                actions.append(RouteAction(kind: .add, route: route,
-                                           reason: "Prepare an interface-scoped physical default before split routing."))
+        // Action ordering runs IPv4 (repair -> teardown -> activation) completely
+        // ahead of IPv6 so IPv6 repair or cleanup failures can never starve IPv4.
+        var actions: [RouteAction] = []
+        for family in RouteFamily.allCases {
+            for repair in familyRepairs[family] ?? [] where !slotOccupied(repair) {
+                actions.append(RouteAction(kind: .add, route: repair,
+                                           reason: "Repair a missing physical default from the current SystemConfiguration path.",
+                                           managedOwnership: false))
             }
-            // Retire stale owned routes first, including those occupying the
-            // desired split slot with an old utun interface. Replan after delete.
-            if prerequisitesReady && retire.isEmpty {
-                for route in splits where occupants(route).isEmpty {
+            let desired = familyDesired[family] ?? []
+            let scopedDefaults = familyScopedDefaults[family] ?? []
+            let splits = familySplits[family] ?? []
+            let isConflicted = familyConflicted[family] ?? false
+            let prereqsReady = familyPrereqsReady[family] ?? false
+            let retire = familyRetire[family] ?? []
+            let retireSet = Set(retire)
+            let suspended = desired.isEmpty || !prereqsReady || isConflicted
+
+            let splitDeletes = retained.filter {
+                $0.family == family && $0.isSplit && (suspended || retireSet.contains($0))
+            }
+            let otherDeletes = retire.filter { !$0.isSplit }
+
+            actions += unique(splitDeletes).map {
+                RouteAction(kind: .delete, route: $0,
+                            reason: suspended ? "Suspend owned split routing until the current physical path is ready."
+                                : "Remove an owned route for the previous tunnel.")
+            }
+            actions += unique(otherDeletes).map {
+                RouteAction(kind: .delete, route: $0, reason: "Remove an owned route for the previous physical path.")
+            }
+
+            if !desired.isEmpty && !isConflicted {
+                for route in scopedDefaults where !slotOccupied(route) {
                     actions.append(RouteAction(kind: .add, route: route,
-                                               reason: "Route this address-family half through the current Tailscale interface."))
+                                               reason: "Prepare an interface-scoped physical default before split routing."))
+                }
+                if prereqsReady && retire.isEmpty {
+                    for route in splits where !slotOccupied(route) {
+                        actions.append(RouteAction(kind: .add, route: route,
+                                                   reason: "Route this address-family half through the current Tailscale interface."))
+                    }
                 }
             }
         }
 
-        let borrowed = desired.filter { observed.contains($0) && !owned.contains($0) }
-        let effective: [RouteFamily]
-        if prerequisitesReady && !hasConflict && retire.isEmpty {
-            effective = RouteFamily.allCases.filter { family in
-                let familySplits = splits.filter { $0.family == family }
-                return familySplits.count == 2 && familySplits.allSatisfy { observed.contains($0) }
-            }
-        } else { effective = [] }
+        let allDesired = unique((familyDesired[.ipv4] ?? []) + (familyDesired[.ipv6] ?? []))
+        let borrowed = allDesired.filter {
+            usableObserved.contains($0) && !owned.contains($0) && !unusableSlots.contains($0.slot)
+        }
+        let effective = RouteFamily.allCases.filter { family in
+            let prereqsReady = familyPrereqsReady[family] ?? false
+            let isConflicted = familyConflicted[family] ?? false
+            let retire = familyRetire[family] ?? []
+            let splits = familySplits[family] ?? []
+            return prereqsReady && !isConflicted && retire.isEmpty
+                && splits.count == 2
+                && splits.allSatisfy { usableObserved.contains($0) && !unusableSlots.contains($0.slot) }
+        }
+        let conflictedFamilies = RouteFamily.allCases.filter { familyConflicted[$0] == true }
+        let physicalFamilies = RouteFamily.allCases.filter { paths[$0] != nil }
 
+        let ipv4Conflict = familyConflicted[.ipv4] == true
+        let ipv6Conflict = familyConflicted[.ipv6] == true
         let phase: RoutePhase
-        if hasConflict { phase = .conflict }
-        else if !input.enabled { phase = actions.isEmpty ? .disabled : .waiting }
-        else if !canPrepare { phase = .waiting }
-        else if actions.isEmpty && effective.contains(.ipv4) { phase = .active }
-        else { phase = .degraded }
+        if ipv4Conflict {
+            phase = .conflict
+        } else if !input.enabled {
+            phase = actions.isEmpty ? .disabled : .waiting
+        } else if !sessionCanPrepare {
+            phase = ipv6Conflict && actions.isEmpty ? .conflict : .waiting
+        } else if effective.contains(.ipv4) {
+            let ipv4Pending = actions.contains { $0.route.family == .ipv4 }
+            phase = (!ipv4Pending && actions.isEmpty) ? .active : .degraded
+        } else {
+            phase = .degraded
+        }
 
         return RoutePlan(phase: phase, actions: actions, retainedOwnership: retained,
-                         borrowedRoutes: borrowed, desiredRoutes: desired,
-                         effectiveFamilies: effective, issues: issues)
+                         borrowedRoutes: borrowed, desiredRoutes: allDesired,
+                         effectiveFamilies: effective, conflictedFamilies: conflictedFamilies,
+                         physicalFamilies: physicalFamilies, issues: issues)
     }
 
     // Call only after observing the actual syscall/command outcome. `alreadyPresent`
@@ -352,13 +475,19 @@ enum RoutePolicy {
     }
 }
 
-// The OS adapter supplies the marker separately from the route tuple. A marker
-// alone is not ownership: only a prior durable ledger entry or a saved managed
-// add intent can authorize recovery of an exact marked route. The adapter must
-// serialize helper instances and validate the root-owned journal independently.
+// The OS adapter supplies the marker and usability separately from the route
+// tuple. A marker alone is not ownership: only a prior durable ledger entry or
+// a saved managed add intent can authorize recovery of an exact marked usable route.
 struct RouteObservation: Hashable, Codable {
     let route: RouteSpec
     let helperMarker: Bool
+    let usable: Bool
+
+    init(route: RouteSpec, helperMarker: Bool, usable: Bool = true) {
+        self.route = route
+        self.helperMarker = helperMarker
+        self.usable = usable
+    }
 }
 
 struct RouteJournalUpdate: Equatable, Codable {
@@ -402,9 +531,12 @@ enum RouteJournalPolicy {
         }
         func markedExact(_ route: RouteSpec) -> Bool {
             let matches = observations.filter { $0.route == route }
-            // Ambiguous duplicate tuples, one of which is unmarked, do not grant
-            // deletion authority over another tool's indistinguishable route.
-            return !matches.isEmpty && matches.allSatisfy { $0.helperMarker }
+            let slotOccupants = observations.filter { $0.route.slot == route.slot }
+            // Ambiguous duplicate tuples or any unusable/unmarked route in the
+            // same slot do not grant deletion authority over another writer's route.
+            return !matches.isEmpty && matches.count == 1
+                && slotOccupants.count == 1
+                && matches.allSatisfy { $0.helperMarker && $0.usable }
         }
         var retained = managedUnique(ownedRoutes).filter { markedExact($0) }
         if let pending = pendingAction, pending.kind == .add,

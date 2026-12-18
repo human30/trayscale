@@ -34,13 +34,17 @@ struct RoutePolicyTests {
         var previous: [PhysicalPath] = []
         var repair = true
         var routes: [RouteSpec] = [RoutePolicyTests.lan.defaultRoute(scoped: false)]
+        var unusable: [RouteSpec] = []
         var owned: [RouteSpec] = []
+        var repairFamilies: Set<RouteFamily>? = nil
+        var blockedFamilies: Set<RouteFamily> = []
 
         func plan() -> RoutePlan {
             RoutePolicy.plan(input: RoutePolicyInput(enabled: enabled, daemonRunning: running,
                 exitNodeSelected: selected, tailscaleInterface: tunnel, physicalPaths: paths,
                 existingRoutes: routes, ownedRoutes: owned, previousPhysicalPaths: previous,
-                repairPhysicalDefault: repair, exitNodeAllowsIPv6: exitNodeAllowsIPv6))
+                repairPhysicalDefault: repair, exitNodeAllowsIPv6: exitNodeAllowsIPv6,
+                unusableRoutes: unusable, repairFamilies: repairFamilies, blockedFamilies: blockedFamilies))
         }
 
         mutating func settle() -> [RouteAction] {
@@ -90,6 +94,9 @@ struct RoutePolicyTests {
         try testCanonicalizationAndJournalGuard()
         testAmbiguousPaths()
         try testJournalObservationRecovery()
+        testIPv6ConflictPreservesIPv4()
+        testIPv6ScopedLossAndBlockedBackoffPreserveIPv4()
+        testUnusableSlotBlocksBorrowAndOwnership()
         print("\n\(failures == 0 ? "All route policy checks passed." : "\(failures) route policy checks failed.")")
         exit(failures == 0 ? 0 : 1)
     }
@@ -485,5 +492,103 @@ struct RoutePolicyTests {
         let actions = cleanup.settle()
         expect(actions.count == 1 && actions.first?.route == route && cleanup.owned.isEmpty,
                "recovered timeout ownership permits precise restart cleanup")
+
+        let unusableMarked = RouteObservation(route: route, helperMarker: true, usable: false)
+        expect(RouteJournalPolicy.recover(ownedRoutes: [route], pendingAction: add, observations: [unusableMarked]).ownedRoutes.isEmpty,
+               "an unusable route in a managed slot never grants or retains cleanup ownership")
+    }
+
+    static func testIPv6ConflictPreservesIPv4() {
+        var state = Harness()
+        state.paths.append(lan6)
+        // Simulate tailscaled installing ::/0 -iface utun4 before physical IPv6 default appeared.
+        let tunnelDefault6 = RouteSpec(family: .ipv6, prefix: "::/0", gateway: nil, interface: tun, scoped: false)
+        state.routes.append(tunnelDefault6)
+        let actions = state.settle()
+        let settled = state.plan()
+        expect(settled.phase == .active && settled.effectiveFamilies == [.ipv4] && !settled.ipv6Active,
+               "an IPv6 tunnel default conflict preserves active IPv4 Exit Node routing")
+        expect(settled.conflictedFamilies == [.ipv6],
+               "IPv6 conflict is reported on the affected family only")
+        expect(settled.issues.contains { $0.contains("Unexpected tunnel default on \(tun) conflicts with ipv6") },
+               "unexpected tunnel default produces a specific diagnostic")
+        expect(state.routes.contains(tunnelDefault6) && !actions.contains { $0.route == tunnelDefault6 },
+               "helper never deletes or replaces an unowned tunnel default")
+
+        // Also verify an IPv4-only Exit Node stays active on IPv4 when IPv6 has a foreign default.
+        var ipv4Only = Harness()
+        ipv4Only.paths.append(lan6)
+        ipv4Only.exitNodeAllowsIPv6 = false
+        let foreign6 = RouteSpec(family: .ipv6, prefix: "::/0", gateway: "fe80::99", interface: "en7", scoped: false)
+        ipv4Only.routes.append(foreign6)
+        _ = ipv4Only.settle()
+        expect(ipv4Only.plan().phase == .active && ipv4Only.plan().effectiveFamilies == [.ipv4],
+               "IPv4-only Exit Node stays active even when IPv6 default has a foreign route")
+        expect(ipv4Only.routes.contains(foreign6), "foreign IPv6 default remains untouched")
+    }
+
+    static func testIPv6ScopedLossAndBlockedBackoffPreserveIPv4() {
+        var state = Harness()
+        state.paths.append(lan6)
+        state.routes.append(lan6.defaultRoute(scoped: false))
+        _ = state.settle()
+        expect(state.plan().effectiveFamilies == [.ipv4, .ipv6], "dual-stack baseline activates both families")
+
+        // Drop IPv6 scoped default while IPv4 remains healthy.
+        state.routes.removeAll { $0 == lan6.defaultRoute(scoped: true) }
+        let degraded = state.plan()
+        expect(degraded.effectiveFamilies == [.ipv4], "losing IPv6 scoped prerequisite keeps IPv4 effective")
+        expect(!degraded.actions.contains { $0.route.family == .ipv4 },
+               "IPv6 prerequisite loss never suspends or mutates IPv4 routes")
+        expect(degraded.actions.contains { $0.kind == .delete && $0.route.family == .ipv6 && $0.route.isSplit },
+               "IPv6 prerequisite loss suspends only IPv6 split routes")
+
+        // Blocking IPv6 (e.g. after repeated IPv6 mutation or repair failure) allows fresh IPv4 convergence
+        // even when the physical IPv6 default is missing (B1 regression check).
+        var backedOff = Harness()
+        backedOff.paths.append(lan6)
+        backedOff.blockedFamilies = [.ipv6]
+        let backedOffActions = backedOff.settle()
+        expect(!backedOffActions.contains { $0.route.family == .ipv6 },
+               "IPv6 backoff suppresses failing IPv6 repairs so they cannot starve IPv4")
+        expect(backedOff.plan().phase == .active && backedOff.plan().effectiveFamilies == [.ipv4] && !backedOff.owned.contains { $0.family == .ipv6 },
+               "IPv6 failure backoff allows IPv4 Exit Node routing to converge cleanly")
+
+        // Even before IPv6 is backed off, IPv4 activation/teardown runs ahead of missing IPv6 repair.
+        var ipv4Priority = Harness()
+        ipv4Priority.paths.append(lan6)
+        // IPv4 has normal default, IPv6 is missing ::/0.
+        let firstAction = ipv4Priority.plan().actions.first
+        expect(firstAction?.route.family == .ipv4,
+               "IPv4 convergence takes priority over a missing IPv6 physical-default repair")
+
+        // Pausing repair for IPv4 (e.g. after retry cap) must still require observing a valid IPv4 default (S2 check).
+        var cappedRepair = Harness()
+        cappedRepair.routes = []
+        cappedRepair.repairFamilies = []
+        let cappedPlan = cappedRepair.plan()
+        expect(!cappedPlan.actions.contains { $0.route.isSplit } && cappedPlan.effectiveFamilies.isEmpty,
+               "pausing automatic default repair still requires observing a valid physical default before split activation")
+    }
+
+    static func testUnusableSlotBlocksBorrowAndOwnership() {
+        var state = Harness()
+        let blackholeHalf = halves()[0]
+        state.unusable = [blackholeHalf]
+        let plan = state.plan()
+        expect(plan.phase == .conflict && plan.conflictedFamilies == [.ipv4],
+               "an unusable route (e.g. BLACKHOLE/REJECT) in an IPv4 split slot triggers conflict")
+        expect(!plan.borrowedRoutes.contains(blackholeHalf) && !plan.actions.contains { $0.route == blackholeHalf },
+               "an unusable route is never borrowed, overwritten, or deleted")
+
+        // Unusable route in IPv6 split slot must still leave IPv4 active.
+        var v6Unusable = Harness()
+        v6Unusable.paths.append(lan6)
+        v6Unusable.routes.append(lan6.defaultRoute(scoped: false))
+        v6Unusable.unusable = [halves(.ipv6)[0]]
+        _ = v6Unusable.settle()
+        expect(v6Unusable.plan().phase == .active && v6Unusable.plan().effectiveFamilies == [.ipv4]
+               && v6Unusable.plan().conflictedFamilies == [.ipv6],
+               "an unusable IPv6 split route blocks IPv6 while preserving active IPv4")
     }
 }

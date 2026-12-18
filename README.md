@@ -1,4 +1,4 @@
-# Trayscale 2.4.0
+# Trayscale 2.5.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -89,6 +89,12 @@ On first startup, Trayscale imports the Taildrop auto-receive setting and absolu
 If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, activates the legacy app, and exits before opening the shared Taildrop inbox. Quit TailscaleTray from its menu bar icon, then reopen Trayscale. The installer warns if it finds the legacy app in the installation directory or its user LaunchAgent. Remove the old app and `~/Library/LaunchAgents/local.tailscaletray.app.plist` to prevent a later login from starting both.
 
 ## Features
+
+### Menu Bar Icon, Devices & Quick Actions
+- Native 3×3 dot-matrix menu bar template icon (automatically adapts to macOS Light/Dark mode and shows Connected, Disconnected, Exit Node, Warning, and Taildrop Drop states) plus a bundled `AppIcon.icns` application icon.
+- **This Device** submenu: view and copy Tailscale IPv4, Tailscale IPv6, MagicDNS, STUN-observed Public IP, home DERP region, and run an on-demand **Verify Egress IP…** check.
+- **Network Devices** list grouped into My Devices and Other Devices (online first) with OS, Direct vs DERP status, traffic counters, one-click copy (IPv4, IPv6, MagicDNS, Public IP), live LocalAPI **Ping** (latency + Direct/DERP path), **Open SSH in Terminal…**, and direct Taildrop send.
+- **Tailscale Settings & Accounts**: toggle `--accept-routes` and `--accept-dns`, switch Tailnet profiles (`tailscale switch`), inspect `tailscaled` Health warnings, and jump to the Tailscale Admin Console.
 
 ### Sending Files (Taildrop)
 - Drag and drop files from Finder onto the menu bar icon, or choose **Send Files via Taildrop** from the menu.

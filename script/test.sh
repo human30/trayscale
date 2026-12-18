@@ -37,7 +37,7 @@ fi
 "$TEST_DIR/RoutePolicyTests"
 if [ "$(uname -s)" = Darwin ]; then
     "${SWIFT_COMPILER[@]}" -swift-version 5 -parse-as-library \
-        -framework SystemConfiguration \
+        -framework SystemConfiguration -framework IOKit \
         "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
         "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/TrayscaleRouteHelper.swift" \
         -o "$TEST_DIR/TrayscaleRouteHelper"

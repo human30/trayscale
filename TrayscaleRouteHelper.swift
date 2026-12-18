@@ -2,6 +2,8 @@ import Foundation
 import Dispatch
 import Darwin
 import SystemConfiguration
+import IOKit
+import IOKit.pwr_mgt
 
 // Root-only adapter for RoutePolicy. It never executes the Homebrew CLI, never
 // patches tailscaled, and accepts no executable/path/route data over IPC.
@@ -50,12 +52,20 @@ private struct HelperJournal: Codable {
     var ownedRoutes: [RouteSpec] = []
     var pendingAction: RouteAction?
     var wasManaging: Bool = false
+    var recoveryUntilWall: TimeInterval? = nil
 
-    mutating func finishRecoveryIfSettled(deselected: Bool, expired: Bool,
+    mutating func finishRecoveryIfSettled(deselected: Bool, stabilized: Bool, expired: Bool,
                                           paths: [PhysicalPath], observed: [ObservedRoute]) {
         guard wasManaging, ownedRoutes.isEmpty, !enabled || deselected else { return }
-        if expired || paths.allSatisfy({ path in observed.contains { $0.spec == path.defaultRoute(scoped: false) } }) {
+        if expired {
             wasManaging = false
+            recoveryUntilWall = nil
+            return
+        }
+        guard stabilized, !paths.isEmpty else { return }
+        if paths.allSatisfy({ path in observed.contains { $0.usable && $0.spec == path.defaultRoute(scoped: false) } }) {
+            wasManaging = false
+            recoveryUntilWall = nil
         }
     }
 }
@@ -107,7 +117,12 @@ private enum SecureFiles {
                 let absolute = target.hasPrefix("/") ? target : cursor + "/" + target
                 cursor = try trustedDirectory(absolute, linksRemaining: &linksRemaining)
             } else {
-                guard st.st_mode & S_IFMT == S_IFDIR, st.st_mode & 0o022 == 0 else {
+                // macOS ships /private/var/run as 0775 root:daemon (gid 1). Allow
+                // group-write solely on that exact canonical runtime directory for
+                // system groups wheel(0)/daemon(1), while never allowing world-write.
+                let groupWriteAllowed = (next == "/private/var/run" && (st.st_gid == 0 || st.st_gid == 1))
+                let forbiddenMask: mode_t = groupWriteAllowed ? 0o002 : 0o022
+                guard st.st_mode & S_IFMT == S_IFDIR, st.st_mode & forbiddenMask == 0 else {
                     throw HelperFailure.invalid("Helper paths must have non-writable parent directories.")
                 }
                 cursor = next
@@ -193,8 +208,15 @@ private enum IPAddress {
             storage.withUnsafeMutableBytes { inet_pton(af, source, $0.baseAddress!) }
         }
         guard parsed == 1 else { return nil }
+        return formatBytes(storage, family: family)
+    }
+
+    static func formatBytes(_ bytes: [UInt8], family: RouteFamily) -> String? {
+        let expected = family == .ipv4 ? 4 : 16
+        guard bytes.count >= expected else { return nil }
+        let af = family == .ipv4 ? AF_INET : AF_INET6
         var output = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let result = storage.withUnsafeBytes { inet_ntop(af, $0.baseAddress!, &output, socklen_t(output.count)) }
+        let result = bytes.withUnsafeBytes { inet_ntop(af, $0.baseAddress!, &output, socklen_t(output.count)) }
         guard result != nil else { return nil }
         return String(cString: output)
     }
@@ -207,6 +229,10 @@ private enum IPAddress {
     static func isLinkLocalIPv6(_ normalized: String) -> Bool {
         guard let first = UInt16(normalized.prefix(while: { $0 != ":" }), radix: 16) else { return false }
         return (0xfe80...0xfebf).contains(first)
+    }
+
+    static func isLinkLocalIPv6Bytes(_ bytes: [UInt8]) -> Bool {
+        bytes.count >= 2 && bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
     }
 
     static func gatewayArgument(_ gateway: String, family: RouteFamily, interface: String) -> String {
@@ -280,9 +306,39 @@ private enum PhysicalNetwork {
     }
 }
 
+private enum DNSObserver {
+    // Matches tailscale/tailscale net/dns/manager_darwin.go synthetic global DNS key.
+    static let tailscaleGlobalDNSKey = "State:/Network/Service/FF457792-79C0-4A25-8392-D875BBEACCA6/DNS"
+
+    static func observeTailscaleDefaultResolver() -> Bool? {
+        guard let store = SCDynamicStoreCreate(nil, "local.trayscale.routing.dns" as CFString, nil, nil) else {
+            return nil
+        }
+        guard let dict = SCDynamicStoreCopyValue(store, tailscaleGlobalDNSKey as CFString) as? [String: Any] else {
+            return false
+        }
+        let servers = dict["ServerAddresses"] as? [String] ?? []
+        let matchDomains = dict["SupplementalMatchDomains"] as? [String] ?? []
+        return !servers.isEmpty && matchDomains.contains("")
+    }
+
+    static func advisory(daemon: DaemonObservation?, tailscaleDefaultObserved: Bool?) -> String? {
+        guard let daemon, daemon.running, daemon.selected else { return nil }
+        if daemon.prefs.corpDNS == false {
+            return "Tailscale DNS (--accept-dns) is disabled; DNS queries may bypass the Exit Node or fail on ISP resolvers."
+        }
+        if tailscaleDefaultObserved == false {
+            return "Tailscale global DNS resolver was not observed; verify your DNS path if lookups fail or appear direct."
+        }
+        return nil
+    }
+}
+
 private struct HelperDaemonStatus: Decodable {
     struct Node: Decodable { let TailscaleIPs: [String]? }
     struct PeerStatus: Decodable {
+        let ID: String?
+        let TailscaleIPs: [String]?
         let AllowedIPs: [String]?
         let ExitNode: Bool?
     }
@@ -298,9 +354,21 @@ private struct HelperDaemonStatus: Decodable {
         case selfNode = "Self"
     }
     var addresses: [String] { selfNode?.TailscaleIPs ?? TailscaleIPs ?? [] }
-    var exitNodeAllowsIPv6: Bool {
-        guard let peers = Peer else { return true }
-        return !peers.values.contains { $0.ExitNode == true && $0.AllowedIPs?.contains("::/0") == false }
+
+    // Require consistent active ExitNode selection and preference identity.
+    // Missing or contradictory capability evidence returns false conservatively.
+    func exitNodeAllowsIPv6(prefs: DaemonPreferences) -> Bool {
+        guard let peers = Peer else { return false }
+        let activePeers = peers.values.filter { $0.ExitNode == true }
+        guard activePeers.count == 1, let active = activePeers.first else { return false }
+        if let targetID = prefs.exitNodeID, !targetID.isEmpty {
+            guard active.ID == targetID else { return false }
+        } else if let targetIP = prefs.exitNodeIP, !targetIP.isEmpty,
+                  targetIP != "0.0.0.0", targetIP != "::", targetIP != "invalid IP" {
+            guard active.TailscaleIPs?.contains(targetIP) == true else { return false }
+        }
+        guard let allowed = active.AllowedIPs else { return false }
+        return allowed.contains("::/0")
     }
 }
 
@@ -323,39 +391,273 @@ private struct DaemonObservation {
 private struct ObservedRoute {
     let spec: RouteSpec
     let helperMarker: Bool
+    let usable: Bool
 }
 
-private enum RouteTableParser {
-    static func parse(_ text: String, family: RouteFamily) throws -> [ObservedRoute] {
-        var interfaceColumn: Int?
-        var sawHeader = false
-        var result: [ObservedRoute] = []
-        for line in text.split(whereSeparator: \.isNewline) {
-            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-            if fields.first == "Destination", fields.count >= 4 {
-                interfaceColumn = fields.firstIndex(of: "Netif")
-                sawHeader = interfaceColumn != nil
+// Native Darwin sysctl(NET_RT_DUMP2) RIB reader. Eliminates repeated netstat
+// subprocesses, handles compressed/0xff masks and KAME embedded IPv6 scopes,
+// and retains unusable routes occupying managed slots so policy refuses them.
+private enum DarwinRIBReader {
+    static let maxDumpBytes = 16 * 1024 * 1024
+    static let rtmVersion: UInt8 = UInt8(RTM_VERSION)
+    static let rtmGet2: UInt8 = UInt8(RTM_GET2)
+    static let rtaDst: Int32 = Int32(RTA_DST)
+    static let rtaGateway: Int32 = Int32(RTA_GATEWAY)
+    static let rtaNetmask: Int32 = Int32(RTA_NETMASK)
+
+    static func systemInterfaceName(_ index: UInt16) -> String? {
+        guard index > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        guard if_indextoname(UInt32(index), &buf) != nil else { return nil }
+        let name = String(cString: buf)
+        return IPAddress.interfaceName(name) ? name : nil
+    }
+
+    static func dumpRaw() throws -> Data {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_DUMP2, 0]
+        for _ in 0..<4 {
+            var needed: Int = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &needed, nil, 0) == 0 else {
+                throw HelperFailure.invalid("Unable to size the kernel routing table (errno=\(errno)).")
+            }
+            if needed == 0 { return Data() }
+            let allocSize = needed + (needed / 4) + 4096
+            guard allocSize > 0, allocSize <= maxDumpBytes else {
+                throw HelperFailure.invalid("Kernel routing table exceeds safety limit; refusing route changes.")
+            }
+            var buffer = [UInt8](repeating: 0, count: allocSize)
+            var actual = allocSize
+            let rc = sysctl(&mib, UInt32(mib.count), &buffer, &actual, nil, 0)
+            if rc == 0 {
+                guard actual <= buffer.count else {
+                    throw HelperFailure.invalid("Kernel routing table returned an out-of-bounds length.")
+                }
+                return Data(buffer.prefix(actual))
+            }
+            if errno == ENOMEM { continue }
+            throw HelperFailure.invalid("Unable to read the kernel routing table (errno=\(errno)).")
+        }
+        throw HelperFailure.invalid("Kernel routing table kept changing during dump; will retry.")
+    }
+
+    static func readCurrent() throws -> [ObservedRoute] {
+        try parse(dumpRaw(), ifNameLookup: systemInterfaceName)
+    }
+
+    static func parse(_ data: Data, ifNameLookup: (UInt16) -> String?) throws -> [ObservedRoute] {
+        // Normalize to a zero-based contiguous buffer so non-zero-index Data slices never trap.
+        let bytes = Array(data)
+        let hdrSize = MemoryLayout<rt_msghdr2>.size
+        var offset = 0
+        var results: [ObservedRoute] = []
+
+        while offset < bytes.count {
+            guard offset + hdrSize <= bytes.count else {
+                throw HelperFailure.invalid("Truncated kernel routing header; refusing route changes.")
+            }
+            var hdr = rt_msghdr2()
+            _ = withUnsafeMutableBytes(of: &hdr) { dst in
+                bytes.withUnsafeBytes { src in
+                    memcpy(dst.baseAddress!, src.baseAddress!.advanced(by: offset), hdrSize)
+                }
+            }
+            let msglen = Int(hdr.rtm_msglen)
+            guard msglen >= hdrSize, offset + msglen <= bytes.count else {
+                throw HelperFailure.invalid("Malformed kernel routing message length; refusing route changes.")
+            }
+            let recordEnd = offset + msglen
+            defer { offset = recordEnd }
+
+            guard hdr.rtm_version == rtmVersion else {
+                throw HelperFailure.invalid("Unsupported kernel routing message version \(hdr.rtm_version).")
+            }
+            guard hdr.rtm_type == rtmGet2 else {
+                throw HelperFailure.invalid("Unexpected kernel routing message type \(hdr.rtm_type).")
+            }
+
+            let flags = hdr.rtm_flags
+            // Cloned host/neighbor entries and host routes (/32, /128) are never
+            // default (/0) or split (/1) routes.
+            if (flags & RTF_WASCLONED) != 0 || (flags & RTF_HOST) != 0 { continue }
+
+            // Walk every set RTAX bit in order using Darwin 4-byte sockaddr rounding.
+            var cursor = offset + hdrSize
+            var addrs: [Int: Range<Int>] = [:]
+            for rtax in 0..<Int(RTAX_MAX) {
+                let bit = Int32(1) << Int32(rtax)
+                guard (hdr.rtm_addrs & bit) != 0 else { continue }
+                guard cursor < recordEnd else {
+                    throw HelperFailure.invalid("Truncated sockaddr in kernel routing record.")
+                }
+                let saLen = Int(bytes[cursor])
+                let step = max(4, (saLen + 3) & ~3)
+                guard cursor + saLen <= recordEnd, cursor + step <= recordEnd else {
+                    throw HelperFailure.invalid("Out-of-bounds sockaddr in kernel routing record.")
+                }
+                addrs[rtax] = cursor..<(cursor + saLen)
+                cursor += step
+            }
+
+            // A route without both destination and netmask cannot be a /0 or /1 prefix.
+            guard let dstRange = addrs[Int(RTAX_DST)],
+                  let maskRange = addrs[Int(RTAX_NETMASK)],
+                  dstRange.count >= 2 else { continue }
+
+            let dstFamilyByte = Int32(bytes[dstRange.lowerBound + 1])
+            let family: RouteFamily
+            switch dstFamilyByte {
+            case AF_INET: family = .ipv4
+            case AF_INET6: family = .ipv6
+            default: continue
+            }
+
+            guard let prefixLen = decodeContiguousMask(bytes: bytes, range: maskRange, family: family),
+                  prefixLen == 0 || prefixLen == 1 else { continue }
+
+            guard let dstBytes = decodeAddressBytes(bytes: bytes, range: dstRange, family: family, expectedScope: nil) else {
+                throw HelperFailure.invalid("Malformed destination address in kernel routing record.")
+            }
+            guard let canonicalPrefix = canonicalManagedPrefix(bytes: dstBytes.address, prefixLen: prefixLen, family: family) else {
                 continue
             }
-            guard let column = interfaceColumn, fields.count > column, fields.count >= 3 else { continue }
-            let flags = fields[2]
-            let name = fields[column]
-            guard IPAddress.interfaceName(name) else { continue }
-            let candidate = RouteSpec(family: family, prefix: fields[0], gateway: nil, interface: name, scoped: flags.contains("I"))
-            // We never mutate or take ownership of ordinary LAN, host or subnet routes.
-            guard candidate.isDefault || family.splitPrefixes.contains(candidate.prefix) else { continue }
-            let gateway: String?
-            if flags.contains("G") && !fields[1].hasPrefix("link#") {
-                guard let normalized = IPAddress.normalize(fields[1], family: family) else {
-                    throw HelperFailure.invalid("Unrecognized gateway in the routing table; refusing route changes.")
+
+            let scoped = (flags & RTF_IFSCOPE) != 0
+            let helperMarker = (flags & RTF_PROTO2) != 0
+            guard let name = ifNameLookup(hdr.rtm_index) else {
+                // Unresolved interface identity on a scoped route could hide an
+                // owned scoped default; fail closed rather than losing ownership.
+                if scoped {
+                    throw HelperFailure.invalid("Unresolved interface index \(hdr.rtm_index) on scoped route; refusing route changes.")
                 }
-                gateway = normalized
-            } else { gateway = nil }
-            result.append(ObservedRoute(spec: RouteSpec(family: family, prefix: candidate.prefix,
-                gateway: gateway, interface: name, scoped: flags.contains("I")), helperMarker: flags.contains("2")))
+                let fallbackIf = "if\(hdr.rtm_index)"
+                results.append(ObservedRoute(
+                    spec: RouteSpec(family: family, prefix: canonicalPrefix, gateway: nil, interface: fallbackIf, scoped: false),
+                    helperMarker: false, usable: false))
+                continue
+            }
+
+            var usable = (flags & RTF_UP) != 0 && (flags & RTF_BLACKHOLE) == 0 && (flags & RTF_REJECT) == 0
+            var gateway: String? = nil
+
+            if (flags & RTF_GATEWAY) != 0 {
+                guard let gwRange = addrs[Int(RTAX_GATEWAY)], gwRange.count >= 2 else {
+                    results.append(ObservedRoute(
+                        spec: RouteSpec(family: family, prefix: canonicalPrefix, gateway: nil, interface: name, scoped: scoped),
+                        helperMarker: false, usable: false))
+                    continue
+                }
+                let gwFamily = Int32(bytes[gwRange.lowerBound + 1])
+                if gwFamily == AF_LINK {
+                    // Only default routes (e.g. point-to-point ppp0) may carry
+                    // a valid AF_LINK gateway with RTF_GATEWAY. Never allow an
+                    // RTF_GATEWAY split route to impersonate a direct -iface split.
+                    let minLinkLen = 8
+                    if prefixLen != 0 || gwRange.count < minLinkLen {
+                        usable = false
+                    }
+                    gateway = nil
+                } else if (family == .ipv4 && gwFamily == AF_INET) || (family == .ipv6 && gwFamily == AF_INET6) {
+                    if let decoded = decodeAddressBytes(bytes: bytes, range: gwRange, family: family, expectedScope: hdr.rtm_index),
+                       !decoded.scopeConflict,
+                       let formatted = IPAddress.formatBytes(decoded.address, family: family) {
+                        gateway = formatted
+                    } else {
+                        usable = false
+                    }
+                } else {
+                    usable = false
+                }
+            }
+
+            let spec = RouteSpec(family: family, prefix: canonicalPrefix, gateway: gateway, interface: name, scoped: scoped)
+            results.append(ObservedRoute(spec: spec, helperMarker: usable && helperMarker, usable: usable))
         }
-        guard sawHeader else { throw HelperFailure.invalid("Unrecognized routing table format; refusing route changes.") }
-        return result
+
+        return results
+    }
+
+    private struct DecodedAddress {
+        let address: [UInt8]
+        let scopeConflict: Bool
+    }
+
+    // Ignore RTAX_NETMASK's sa_family byte (macOS commonly writes 0xff).
+    // Zero-fill trailing bytes omitted by BSD mask compression.
+    private static func decodeContiguousMask(bytes: [UInt8], range: Range<Int>, family: RouteFamily) -> Int? {
+        let addrOffset = family == .ipv4 ? 4 : 8
+        let addrLen = family == .ipv4 ? 4 : 16
+        var mask = [UInt8](repeating: 0, count: addrLen)
+        if range.count > addrOffset {
+            let copyCount = min(addrLen, range.count - addrOffset)
+            for i in 0..<copyCount {
+                mask[i] = bytes[range.lowerBound + addrOffset + i]
+            }
+        }
+        var prefixLen = 0
+        var sawZero = false
+        for byte in mask {
+            for bit in stride(from: 7, through: 0, by: -1) {
+                if (byte & (1 << bit)) != 0 {
+                    if sawZero { return nil }
+                    prefixLen += 1
+                } else {
+                    sawZero = true
+                }
+            }
+        }
+        return prefixLen
+    }
+
+    private static func decodeAddressBytes(bytes: [UInt8], range: Range<Int>, family: RouteFamily,
+                                           expectedScope: UInt16?) -> DecodedAddress? {
+        if family == .ipv4 {
+            guard range.count >= 8 else { return nil }
+            let addr = Array(bytes[(range.lowerBound + 4)..<(range.lowerBound + 8)])
+            return DecodedAddress(address: addr, scopeConflict: false)
+        }
+        guard range.count >= 24 else { return nil }
+        var addr = Array(bytes[(range.lowerBound + 8)..<(range.lowerBound + 24)])
+        var scopeConflict = false
+        if IPAddress.isLinkLocalIPv6Bytes(addr) {
+            let embeddedScope = (UInt16(addr[2]) << 8) | UInt16(addr[3])
+            var sin6ScopeID: UInt32 = 0
+            if range.count >= 28 {
+                _ = withUnsafeMutableBytes(of: &sin6ScopeID) { dst in
+                    bytes.withUnsafeBytes { src in
+                        memcpy(dst.baseAddress!, src.baseAddress!.advanced(by: range.lowerBound + 24), 4)
+                    }
+                }
+            }
+            if embeddedScope != 0, sin6ScopeID != 0, UInt32(embeddedScope) != sin6ScopeID {
+                scopeConflict = true
+            }
+            if let expected = expectedScope, expected != 0 {
+                if embeddedScope != 0, embeddedScope != expected { scopeConflict = true }
+                if sin6ScopeID != 0, sin6ScopeID != UInt32(expected) { scopeConflict = true }
+            }
+            addr[2] = 0
+            addr[3] = 0
+        }
+        return DecodedAddress(address: addr, scopeConflict: scopeConflict)
+    }
+
+    private static func canonicalManagedPrefix(bytes: [UInt8], prefixLen: Int, family: RouteFamily) -> String? {
+        switch (family, prefixLen) {
+        case (.ipv4, 0):
+            return bytes == [0, 0, 0, 0] ? "0.0.0.0/0" : nil
+        case (.ipv4, 1):
+            if bytes == [0, 0, 0, 0] { return "0.0.0.0/1" }
+            if bytes == [128, 0, 0, 0] { return "128.0.0.0/1" }
+            return nil
+        case (.ipv6, 0):
+            return bytes.allSatisfy({ $0 == 0 }) ? "::/0" : nil
+        case (.ipv6, 1):
+            if bytes.allSatisfy({ $0 == 0 }) { return "::/1" }
+            if bytes[0] == 0x80 && bytes.dropFirst().allSatisfy({ $0 == 0 }) { return "8000::/1" }
+            return nil
+        default:
+            return nil
+        }
     }
 }
 
@@ -382,23 +684,24 @@ private final class MacRoutingAdapter {
         catch { throw HelperFailure.invalid("The daemon response is not supported; managed routes will be withdrawn.") }
     }
 
-    func daemon() throws -> DaemonObservation {
-        let status = try readAPI("/localapi/v0/status", as: HelperDaemonStatus.self)
-        let prefs = try readAPI("/localapi/v0/prefs", as: DaemonPreferences.self)
-        guard prefs.wantRunning != nil else {
-            throw HelperFailure.invalid("The daemon preferences schema is not supported; managed routes will be withdrawn.")
+    func daemon(generation: () -> UInt64) throws -> DaemonObservation {
+        for _ in 0..<2 {
+            let before = generation()
+            let status = try readAPI("/localapi/v0/status", as: HelperDaemonStatus.self)
+            let prefs = try readAPI("/localapi/v0/prefs", as: DaemonPreferences.self)
+            guard prefs.wantRunning != nil else {
+                throw HelperFailure.invalid("The daemon preferences schema is not supported; managed routes will be withdrawn.")
+            }
+            if generation() == before {
+                return DaemonObservation(running: status.BackendState == "Running" && prefs.wantRunning != false,
+                                         selected: prefs.hasExitNode, status: status, prefs: prefs)
+            }
         }
-        return DaemonObservation(running: status.BackendState == "Running" && prefs.wantRunning != false,
-                                 selected: prefs.hasExitNode, status: status, prefs: prefs)
+        throw HelperFailure.invalid("Daemon state changed during observation; retrying.")
     }
 
     func routes() throws -> [ObservedRoute] {
-        var result: [ObservedRoute] = []
-        for family in RouteFamily.allCases {
-            let table = try command("/usr/sbin/netstat", ["-rn", "-f", family == .ipv4 ? "inet" : "inet6"])
-            result += try RouteTableParser.parse(table.stdout, family: family)
-        }
-        return result
+        try DarwinRIBReader.readCurrent()
     }
 
     func apply(_ action: RouteAction, observed: [ObservedRoute]) throws -> RouteActionOutcome {
@@ -409,9 +712,20 @@ private final class MacRoutingAdapter {
             throw HelperFailure.invalid("Refusing an out-of-scope route operation.")
         }
         if action.kind == .delete {
-            // Marker plus durable journal plus exact live tuple are all required.
-            guard action.managedOwnership, observed.contains(where: { $0.spec == route && $0.helperMarker }) else { return .notFound }
-        } else if observed.contains(where: { $0.spec == route }) { return .alreadyPresent }
+            // Darwin route deletion matches destination+mask+scope without an
+            // atomic gateway/marker compare-and-swap. Reobserve immediately
+            // before invoking route(8) and require unique, marked, usable slot occupancy.
+            guard action.managedOwnership else { return .notFound }
+            let fresh = try routes()
+            let slotOccupants = fresh.filter { $0.spec.slot == route.slot }
+            guard slotOccupants.count == 1,
+                  let sole = slotOccupants.first,
+                  sole.spec == route, sole.usable, sole.helperMarker else {
+                return .notFound
+            }
+        } else if observed.contains(where: { $0.usable && $0.spec == route }) {
+            return .alreadyPresent
+        }
 
         var args = ["-n", action.kind == .add ? "add" : "delete",
                     route.family == .ipv4 ? "-inet" : "-inet6", route.prefix]
@@ -440,18 +754,35 @@ private final class MacRoutingAdapter {
 }
 
 private final class RouteController {
+    private static let recoveryWindowSeconds: TimeInterval = 45
+    private static let stabilizationWindowSeconds: TimeInterval = 4
+    private static let maxRepairsPerPath = 3
+    private static let familyBackoffSeconds: TimeInterval = 15
+
+    // All recovery state (`journal`, `recoveryUntil`, `stabilizeUntil`,
+    // `rapidCheckUntil`, `wasActivelyManaging`, `lastPathKeys`, `repairCounts`,
+    // `familyBlockedUntil`) is confined exclusively to `queue`.
     private let queue = DispatchQueue(label: "local.trayscale.routing.controller", qos: .utility)
     private let lock = NSLock()
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.4.0")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.0")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
     private var generation: UInt64 = 0
-    private var scheduled = false
+    private var daemonEventGeneration: UInt64 = 0
+    private var scheduledWork: DispatchWorkItem?
+    private var scheduledDeadlineNanos: UInt64?
+    private var scheduleToken: UInt64 = 0
     private var recoveryUntil: TimeInterval = 0
+    private var stabilizeUntil: TimeInterval? = nil
+    private var rapidCheckUntil: TimeInterval = 0
+    private var wasActivelyManaging = false
+    private var lastPathKeys: Set<String> = []
     private var failureBackoff: TimeInterval = 1
+    private var repairCounts: [String: Int] = [:]
+    private var familyBlockedUntil: [RouteFamily: TimeInterval] = [:]
     private var lastDaemonError: String?
 
     init(adapter: MacRoutingAdapter) throws {
@@ -464,10 +795,69 @@ private final class RouteController {
         } else { journal = HelperJournal() }
         desiredEnabled = journal.enabled
         publicStatus.enabled = journal.enabled
-        if journal.wasManaging || !journal.ownedRoutes.isEmpty { recoveryUntil = ProcessInfo.processInfo.systemUptime + 15 }
+        if journal.wasManaging || !journal.ownedRoutes.isEmpty {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if let wall = journal.recoveryUntilWall {
+                let remaining = min(Self.recoveryWindowSeconds, wall - Date().timeIntervalSince1970)
+                if remaining > 0 {
+                    recoveryUntil = nowUptime + remaining
+                    stabilizeUntil = nowUptime + min(Self.stabilizationWindowSeconds, remaining)
+                } else {
+                    // An expired durable window must never restart into a fresh 45s repair window.
+                    recoveryUntil = 0
+                    stabilizeUntil = nil
+                    if journal.ownedRoutes.isEmpty {
+                        journal.wasManaging = false
+                        journal.recoveryUntilWall = nil
+                    }
+                }
+            } else {
+                let remaining: TimeInterval = 20
+                recoveryUntil = nowUptime + remaining
+                stabilizeUntil = nowUptime + min(Self.stabilizationWindowSeconds, remaining)
+            }
+        }
     }
 
     func snapshot() -> RouteHelperStatus { lock.lock(); defer { lock.unlock() }; return publicStatus }
+
+    func currentDaemonEventGeneration() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }; return daemonEventGeneration
+    }
+
+    // Capture trusted selection transitions from IPN events even if a rapid
+    // select->clear completes inside the reconciliation debounce window.
+    // All recovery/journal mutations are confined to `queue`.
+    func noteDaemonEvent(_ event: IpnNotify) {
+        lock.lock()
+        daemonEventGeneration &+= 1
+        let armRecovery = desiredEnabled && event.prefs?.hasExitNode == true
+        lock.unlock()
+        if armRecovery {
+            queue.async { [weak self] in
+                guard let self else { return }
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                self.wasActivelyManaging = true
+                self.recoveryUntil = max(self.recoveryUntil, nowUptime + Self.recoveryWindowSeconds)
+                self.stabilizeUntil = nil
+                self.journal.wasManaging = true
+                self.journal.recoveryUntilWall = Date().timeIntervalSince1970 + Self.recoveryWindowSeconds
+                try? SecureFiles.save(self.journal)
+            }
+        }
+        schedule()
+    }
+
+    func noteDaemonStreamError() {
+        lock.lock(); daemonEventGeneration &+= 1; lock.unlock()
+        schedule(after: 1)
+    }
+
+    func noteSystemWake() {
+        HelperLog.write("System wake observed; scheduling route and watcher reconciliation.")
+        lock.lock(); daemonEventGeneration &+= 1; lock.unlock()
+        schedule(after: 0.5)
+    }
 
     func request(_ action: RouteHelperAction) -> RouteHelperResponse {
         lock.lock()
@@ -489,16 +879,37 @@ private final class RouteController {
         return RouteHelperResponse(ok: true, status: response)
     }
 
+    // Earliest-deadline scheduler using a single monotonic DispatchTime and
+    // token identity so an already-started canceled item cannot clear newer state.
     func schedule(after delay: TimeInterval = 0.15) {
+        let clampedDelay = max(0, delay)
+        let deadline = DispatchTime.now() + clampedDelay
+        let targetNanos = deadline.uptimeNanoseconds
         lock.lock()
-        guard !stopping, !scheduled else { lock.unlock(); return }
-        scheduled = true
-        lock.unlock()
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.lock.lock(); self.scheduled = false; let stop = self.stopping; self.lock.unlock()
-            if !stop { _ = self.tick(cleanupOnly: false, budget: 4) }
+        guard !stopping else { lock.unlock(); return }
+        if let existingNanos = scheduledDeadlineNanos, existingNanos <= targetNanos + 20_000_000 {
+            lock.unlock()
+            return
         }
+        scheduledWork?.cancel()
+        scheduleToken &+= 1
+        let myToken = scheduleToken
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = (self.scheduleToken == myToken)
+            if current {
+                self.scheduledWork = nil
+                self.scheduledDeadlineNanos = nil
+            }
+            let stop = self.stopping
+            self.lock.unlock()
+            if current && !stop { _ = self.tick(cleanupOnly: false, budget: 4) }
+        }
+        scheduledWork = item
+        scheduledDeadlineNanos = targetNanos
+        lock.unlock()
+        queue.asyncAfter(deadline: deadline, execute: item)
     }
 
     private func enabledState() -> (Bool, UInt64) {
@@ -513,7 +924,9 @@ private final class RouteController {
         HelperLog.write("Status \(phase): \(message)")
     }
 
-    private func publish(phase: String, message: String, daemon: DaemonObservation?, tunnel: String?, paths: [PhysicalPath], families: [RouteFamily]) {
+    private func publish(phase: String, message: String, daemon: DaemonObservation?, tunnel: String?,
+                         paths: [PhysicalPath], families: [RouteFamily], physicalIPv6Observed: Bool?,
+                         ipv6Conflict: Bool?, tailscaleDefaultResolverObserved: Bool?, dnsAdvisory: String?) {
         lock.lock()
         publicStatus.enabled = desiredEnabled
         setPhase(phase, message: message)
@@ -522,9 +935,17 @@ private final class RouteController {
         publicStatus.physicalInterface = paths.first(where: { $0.family == .ipv4 })?.interface
         publicStatus.ipv4Active = families.contains(.ipv4)
         publicStatus.ipv6Active = families.contains(.ipv6)
+        publicStatus.physicalIPv6Observed = physicalIPv6Observed
+        publicStatus.ipv6Conflict = ipv6Conflict
+        publicStatus.tailscaleDefaultResolverObserved = tailscaleDefaultResolverObserved
+        publicStatus.dnsAdvisory = dnsAdvisory
         publicStatus.updatedAt = Date().timeIntervalSince1970
         selectedExit = daemon?.running == true && daemon?.selected == true
         lock.unlock()
+    }
+
+    private func repairKey(for path: PhysicalPath) -> String {
+        "\(path.family.rawValue)|\(path.interface)|\(path.gateway)"
     }
 
     @discardableResult
@@ -534,82 +955,180 @@ private final class RouteController {
         journal.enabled = state.0
         var daemon: DaemonObservation?
         var daemonError: String?
+        let initialDaemonGen = currentDaemonEventGeneration()
         if !cleanupOnly {
-            do { daemon = try adapter.daemon() }
+            do { daemon = try adapter.daemon(generation: currentDaemonEventGeneration) }
             catch { daemonError = error.localizedDescription }
             if let daemonError, daemonError != lastDaemonError {
                 HelperLog.write("Daemon observation failed: \(daemonError)")
             }
             lastDaemonError = daemonError
         }
-        if daemon?.selected == true && daemon?.running == true && state.0 {
-            recoveryUntil = ProcessInfo.processInfo.systemUptime + 15
+        let nowWall = Date().timeIntervalSince1970
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let activelyManagingNow = !cleanupOnly && daemon?.selected == true && daemon?.running == true && state.0
+        if activelyManagingNow {
+            if !wasActivelyManaging {
+                // Reset repair budgets only on an actual new session transition.
+                repairCounts.removeAll()
+                familyBlockedUntil.removeAll()
+            }
+            wasActivelyManaging = true
+            recoveryUntil = max(recoveryUntil, nowUptime + Self.recoveryWindowSeconds)
             journal.wasManaging = true
+            journal.recoveryUntilWall = nowWall + Self.recoveryWindowSeconds
+            stabilizeUntil = nil
+            rapidCheckUntil = 0
+        } else if wasActivelyManaging && (!state.0 || daemon?.selected == false) {
+            // Newly observed deselection or disable: arm one bounded recovery + stabilization window.
+            wasActivelyManaging = false
+            stabilizeUntil = nowUptime + Self.stabilizationWindowSeconds
+            recoveryUntil = max(recoveryUntil, nowUptime + Self.recoveryWindowSeconds)
+            journal.wasManaging = true
+            journal.recoveryUntilWall = nowWall + Self.recoveryWindowSeconds
+            rapidCheckUntil = nowUptime + 10
         }
+
         do {
             var mutations = 0
             while mutations < 12 {
-                if !cleanupOnly && enabledState().1 != state.1 { schedule(); return false }
+                if !cleanupOnly && (enabledState().1 != state.1 || currentDaemonEventGeneration() != initialDaemonGen) {
+                    schedule(after: 0.05)
+                    return false
+                }
+                let loopNow = ProcessInfo.processInfo.systemUptime
                 let interfaces = try interfaceAddresses()
                 let paths = try PhysicalNetwork.paths(interfaces: interfaces)
+                let currentPathKeys = Set(paths.map(repairKey(for:)))
+                if currentPathKeys != lastPathKeys {
+                    repairCounts.removeAll()
+                    lastPathKeys = currentPathKeys
+                }
                 let tunnel = daemon?.tunnel(in: interfaces)
                 let observed = try adapter.routes()
                 // A normal upstream update may replace our routes. Losing our
                 // protocol marker relinquishes ownership even if the tuple matches.
                 let recovery = RouteJournalPolicy.recover(ownedRoutes: journal.ownedRoutes,
                     pendingAction: journal.pendingAction,
-                    observations: observed.map { RouteObservation(route: $0.spec, helperMarker: $0.helperMarker) })
+                    observations: observed.map { RouteObservation(route: $0.spec, helperMarker: $0.helperMarker, usable: $0.usable) })
                 journal.ownedRoutes = recovery.ownedRoutes
                 journal.pendingAction = recovery.pendingAction
-                let inRecoveryWindow = ProcessInfo.processInfo.systemUptime < recoveryUntil
-                // Keep watching for a delayed default removal until the in-memory
-                // window expires, even after the durable restart flag is cleared.
-                let shouldRepair = inRecoveryWindow || (cleanupOnly && journal.wasManaging)
+
+                let inRecoveryWindow = loopNow < recoveryUntil
+                let shouldRepairBase = inRecoveryWindow || (cleanupOnly && journal.wasManaging && inRecoveryWindow)
+                var allowedRepairFamilies = Set<RouteFamily>()
+                var repairLimitIssues: [String] = []
+                if shouldRepairBase {
+                    for path in paths {
+                        let key = repairKey(for: path)
+                        if (repairCounts[key] ?? 0) < Self.maxRepairsPerPath {
+                            allowedRepairFamilies.insert(path.family)
+                        } else {
+                            repairLimitIssues.append("Repeated physical \(path.family.rawValue) default removals detected; paused automatic repair.")
+                        }
+                    }
+                }
+                let blockedFamilies = Set(familyBlockedUntil.compactMap { $0.value > loopNow ? $0.key : nil })
+                let usableSpecs = observed.filter(\.usable).map(\.spec)
+                let unusableSpecs = observed.filter { !$0.usable }.map(\.spec)
+                let allowsIPv6 = daemon.map { $0.status.exitNodeAllowsIPv6(prefs: $0.prefs) } ?? false
+
                 let input = RoutePolicyInput(enabled: state.0 && !cleanupOnly,
                     daemonRunning: daemon?.running == true, exitNodeSelected: daemon?.selected == true,
                     tailscaleInterface: tunnel, physicalPaths: paths,
-                    existingRoutes: observed.map(\.spec), ownedRoutes: journal.ownedRoutes,
-                    repairPhysicalDefault: shouldRepair, exitNodeAllowsIPv6: daemon?.status.exitNodeAllowsIPv6 ?? true)
+                    existingRoutes: usableSpecs, ownedRoutes: journal.ownedRoutes,
+                    repairPhysicalDefault: shouldRepairBase, exitNodeAllowsIPv6: allowsIPv6,
+                    unusableRoutes: unusableSpecs, repairFamilies: allowedRepairFamilies,
+                    blockedFamilies: blockedFamilies)
                 let plan = RoutePolicy.plan(input: input)
                 journal.ownedRoutes = plan.retainedOwnership
                 if plan.actions.isEmpty {
-                    if cleanupOnly { journal.wasManaging = !journal.ownedRoutes.isEmpty }
-                    else {
-                        journal.finishRecoveryIfSettled(deselected: daemon?.selected == false, expired: !inRecoveryWindow,
+                    if cleanupOnly {
+                        let defaultsPresent = !paths.isEmpty && paths.allSatisfy { path in
+                            observed.contains { $0.usable && $0.spec == path.defaultRoute(scoped: false) }
+                        }
+                        if journal.ownedRoutes.isEmpty && (!inRecoveryWindow || defaultsPresent) {
+                            journal.wasManaging = false
+                            journal.recoveryUntilWall = nil
+                        }
+                    } else {
+                        let stabilized = stabilizeUntil.map { loopNow >= $0 } ?? false
+                        journal.finishRecoveryIfSettled(deselected: daemon?.selected == false,
+                                                        stabilized: stabilized,
+                                                        expired: !inRecoveryWindow,
                                                         paths: paths, observed: observed)
+                        if !journal.wasManaging { stabilizeUntil = nil }
                     }
                 }
                 try SecureFiles.save(journal)
 
                 guard let action = plan.actions.first else {
                     if cleanupOnly {
-                        return journal.ownedRoutes.isEmpty && plan.phase != .conflict
+                        return journal.ownedRoutes.isEmpty && !plan.conflictedFamilies.contains(.ipv4)
                     }
-                    let ready = plan.phase != .conflict && state.0 && daemon?.running == true && daemon?.selected == false && tunnel != nil && paths.contains { $0.family == .ipv4 }
+                    // Revalidate before publishing so an obsolete snapshot is never published with a fresh timestamp.
+                    if enabledState().1 != state.1 || currentDaemonEventGeneration() != initialDaemonGen {
+                        schedule(after: 0.05)
+                        return false
+                    }
+                    let tailscaleDNS = DNSObserver.observeTailscaleDefaultResolver()
+                    let dnsAdvisory = DNSObserver.advisory(daemon: daemon, tailscaleDefaultObserved: tailscaleDNS)
+                    let physicalIPv6Observed: Bool? = paths.contains { $0.family == .ipv6 }
+                    let ipv6Conflict = plan.conflictedFamilies.contains(.ipv6)
+                    let ready = !plan.conflictedFamilies.contains(.ipv4) && state.0
+                        && daemon?.running == true && daemon?.selected == false
+                        && tunnel != nil && paths.contains { $0.family == .ipv4 }
                     let phase: String
                     let message: String
                     if let daemonError {
                         phase = "waiting"; message = daemonError
                     } else if ready {
                         phase = "ready"; message = "Ready to manage Exit Node routes."
-                    } else if plan.phase == .active || (plan.phase == .degraded && plan.effectiveFamilies.contains(.ipv4)) {
+                    } else if plan.effectiveFamilies.contains(.ipv4) {
+                        // Preserve protocol v1 wire semantics: only report "active"
+                        // when both IPv4 and IPv6 routes are installed so older
+                        // v2.4 GUIs never falsely claim IPv6 coverage.
                         phase = plan.ipv6Active ? "active" : "partial"
-                        message = plan.ipv6Active ? "IPv4 and IPv6 routes are applied. Existing LAN routes are preserved."
-                            : "IPv4 routes are applied. IPv6 is not covered; existing LAN routes are preserved."
+                        if plan.ipv6Active {
+                            message = "IPv4 and IPv6 routes are applied. Existing LAN routes are preserved."
+                        } else if ipv6Conflict {
+                            message = "IPv4 routes are applied. IPv6 hit a route conflict and was left unmanaged; existing LAN routes are preserved."
+                        } else if physicalIPv6Observed == false {
+                            message = "IPv4 routes are applied. No trusted physical IPv6 path was observed; existing LAN routes are preserved."
+                        } else {
+                            message = "IPv4 routes are applied. IPv6 is not covered and may use direct egress; existing LAN routes are preserved."
+                        }
                     } else {
                         phase = plan.phase.rawValue
-                        message = plan.issues.first ?? (state.0 ? "Waiting for usable network and daemon state." : "Managed routing is disabled.")
+                        message = repairLimitIssues.first ?? plan.issues.first
+                            ?? (state.0 ? "Waiting for usable network and daemon state." : "Managed routing is disabled.")
                     }
-                    publish(phase: phase, message: message, daemon: daemon, tunnel: tunnel, paths: paths, families: plan.effectiveFamilies)
+                    publish(phase: phase, message: message, daemon: daemon, tunnel: tunnel, paths: paths,
+                            families: plan.effectiveFamilies, physicalIPv6Observed: physicalIPv6Observed,
+                            ipv6Conflict: ipv6Conflict, tailscaleDefaultResolverObserved: tailscaleDNS,
+                            dnsAdvisory: dnsAdvisory)
                     failureBackoff = 1
-                    if !state.0 && ProcessInfo.processInfo.systemUptime < recoveryUntil { schedule(after: 0.75) }
+                    if (journal.wasManaging || !state.0) && loopNow < rapidCheckUntil {
+                        schedule(after: 0.75)
+                    } else if !blockedFamilies.isEmpty {
+                        schedule(after: 5)
+                    }
                     return true
                 }
                 if ProcessInfo.processInfo.systemUptime - started >= budget {
                     if !cleanupOnly {
-                        publish(phase: "preparing", message: "Updating routes for the current network.", daemon: daemon, tunnel: tunnel, paths: paths, families: [])
+                        publish(phase: "preparing", message: "Updating routes for the current network.",
+                                daemon: daemon, tunnel: tunnel, paths: paths, families: plan.effectiveFamilies,
+                                physicalIPv6Observed: paths.contains { $0.family == .ipv6 },
+                                ipv6Conflict: plan.conflictedFamilies.contains(.ipv6),
+                                tailscaleDefaultResolverObserved: nil, dnsAdvisory: nil)
                         schedule(after: 0.2)
                     }
+                    return false
+                }
+                // Revalidate control & daemon generations immediately before writing pending intent or mutating.
+                if !cleanupOnly && (enabledState().1 != state.1 || currentDaemonEventGeneration() != initialDaemonGen) {
+                    schedule(after: 0.05)
                     return false
                 }
                 // Write-ahead intent lets a restarted helper reconcile a crash
@@ -617,18 +1136,34 @@ private final class RouteController {
                 journal.pendingAction = action
                 try SecureFiles.save(journal)
                 let outcome = try adapter.apply(action, observed: observed)
+                if action.kind == .add && !action.managedOwnership && (outcome == .added || outcome == .failed) {
+                    let key = "\(action.route.family.rawValue)|\(action.route.interface)|\(action.route.gateway ?? "")"
+                    repairCounts[key, default: 0] += 1
+                }
                 let recorded = RouteJournalPolicy.recordOutcome(ownedRoutes: journal.ownedRoutes,
                     action: action, outcome: outcome)
                 journal.ownedRoutes = recorded.ownedRoutes
                 journal.pendingAction = recorded.pendingAction
                 try SecureFiles.save(journal)
-                if recorded.needsObservation { throw HelperFailure.invalid("Route update was not confirmed. Recovery will reobserve the current network before retrying.") }
+                if recorded.needsObservation {
+                    if action.route.family == .ipv6 && !cleanupOnly {
+                        // Back off IPv6 independently (including IPv6 repairs) so repeated
+                        // IPv6 errors never starve IPv4 convergence or teardown.
+                        familyBlockedUntil[.ipv6] = ProcessInfo.processInfo.systemUptime + Self.familyBackoffSeconds
+                        schedule(after: 0.25)
+                        return false
+                    }
+                    throw HelperFailure.invalid("Route update was not confirmed. Recovery will reobserve the current network before retrying.")
+                }
+                if action.route.family == .ipv6 { familyBlockedUntil.removeValue(forKey: .ipv6) }
                 mutations += 1
             }
             if !cleanupOnly { schedule(after: 0.3) }
             return false
         } catch {
-            publish(phase: "error", message: error.localizedDescription, daemon: daemon, tunnel: nil, paths: [], families: [])
+            publish(phase: "error", message: error.localizedDescription, daemon: daemon, tunnel: nil, paths: [],
+                    families: [], physicalIPv6Observed: nil, ipv6Conflict: nil,
+                    tailscaleDefaultResolverObserved: nil, dnsAdvisory: nil)
             if !cleanupOnly {
                 let delay = failureBackoff; failureBackoff = min(30, failureBackoff * 2)
                 schedule(after: delay)
@@ -640,7 +1175,14 @@ private final class RouteController {
     func cleanupSynchronously() -> Bool { queue.sync { tick(cleanupOnly: true, budget: 6) } }
 
     func shutdown(completion: @escaping (Bool) -> Void) {
-        lock.lock(); stopping = true; generation &+= 1; lock.unlock()
+        lock.lock()
+        stopping = true
+        generation &+= 1
+        scheduleToken &+= 1
+        scheduledWork?.cancel()
+        scheduledWork = nil
+        scheduledDeadlineNanos = nil
+        lock.unlock()
         adapter.executor.cancelAll()
         queue.async { completion(self.tick(cleanupOnly: true, budget: 5)) }
     }
@@ -659,7 +1201,7 @@ private final class NetworkObserver {
             Unmanaged<NetworkObserver>.fromOpaque(context).takeUnretainedValue().changed?()
         }, &context)
         if let store = dynamicStore {
-            let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] as CFArray
+            let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6", DNSObserver.tailscaleGlobalDNSKey] as CFArray
             let patterns = ["State:/Network/Service/.*/IPv[46]", "State:/Network/Interface/.*/Link"] as CFArray
             SCDynamicStoreSetNotificationKeys(store, keys, patterns)
             SCDynamicStoreSetDispatchQueue(store, queue)
@@ -685,6 +1227,56 @@ private final class NetworkObserver {
         if let store = dynamicStore { SCDynamicStoreSetDispatchQueue(store, nil) }
         routeSource?.cancel(); routeSource = nil; dynamicStore = nil
     }
+}
+
+private final class PowerObserver {
+    private static let messageCanSystemSleep: UInt32 = 0xE0000270
+    private static let messageSystemWillSleep: UInt32 = 0xE0000280
+    private static let messageSystemHasPoweredOn: UInt32 = 0xE0000300
+
+    var onWake: (() -> Void)?
+    private var rootPort: io_connect_t = 0
+    private var notificationPort: IONotificationPortRef?
+    private var notifier: io_object_t = 0
+    private let queue = DispatchQueue(label: "local.trayscale.routing.power", qos: .utility)
+
+    func start() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        queue.sync {
+            rootPort = IORegisterForSystemPower(context, &notificationPort, { refcon, _, messageType, messageArg in
+                guard let refcon else { return }
+                let observer = Unmanaged<PowerObserver>.fromOpaque(refcon).takeUnretainedValue()
+                if messageType == PowerObserver.messageCanSystemSleep || messageType == PowerObserver.messageSystemWillSleep {
+                    // IOAllowPowerChange requires the rootPort returned by IORegisterForSystemPower,
+                    // never the callback's io_service_t parameter.
+                    let port = observer.rootPort
+                    if port != 0 {
+                        let rc = IOAllowPowerChange(port, Int(bitPattern: messageArg))
+                        if rc != KERN_SUCCESS {
+                            HelperLog.write("IOAllowPowerChange failed (rc=\(rc)).")
+                        }
+                    }
+                } else if messageType == PowerObserver.messageSystemHasPoweredOn {
+                    observer.onWake?()
+                }
+            }, &notifier)
+            if rootPort != 0, let port = notificationPort {
+                IONotificationPortSetDispatchQueue(port, queue)
+            }
+        }
+    }
+
+    func stop() {
+        // Serialize teardown on the callback queue so rootPort is never closed mid-callback.
+        queue.sync {
+            if let port = notificationPort { IONotificationPortSetDispatchQueue(port, nil) }
+            if notifier != 0 { IODeregisterForSystemPower(&notifier); notifier = 0 }
+            if rootPort != 0 { IOServiceClose(rootPort); rootPort = 0 }
+            if let port = notificationPort { IONotificationPortDestroy(port); notificationPort = nil }
+        }
+    }
+
+    deinit { stop() }
 }
 
 private final class HelperServer {
@@ -717,17 +1309,29 @@ private final class HelperServer {
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
+        // Keep the socket restricted to the configured UID (0600) inside a
+        // root-owned 0755 directory; never widen to 0666.
         guard bound == 0, chown(RouteHelperLocation.socketPath, uid, 0) == 0,
-              chmod(RouteHelperLocation.socketPath, 0o600) == 0, listen(fd, 8) == 0 else {
+              chmod(RouteHelperLocation.socketPath, 0o600) == 0, listen(fd, 8) == 0,
+              fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
             Darwin.close(fd); throw HelperFailure.invalid("Cannot initialize the protected helper socket.")
         }
-        _ = fcntl(fd, F_SETFL, O_NONBLOCK); _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         readSource.setEventHandler { [weak self] in
             guard let self else { return }
             while true {
                 let peer = accept(fd, nil, nil)
                 if peer < 0 { break }
+                // Set FD_CLOEXEC and authenticate peer credentials synchronously
+                // before acquiring worker capacity or dispatching work.
+                guard fcntl(peer, F_SETFD, FD_CLOEXEC) == 0 else { Darwin.close(peer); continue }
+                var peerUID: uid_t = uid_t.max
+                var peerGID: gid_t = gid_t.max
+                guard getpeereid(peer, &peerUID, &peerGID) == 0,
+                      peerUID == self.uid || peerUID == 0 else {
+                    Darwin.close(peer)
+                    continue
+                }
                 guard self.capacity.wait(timeout: .now()) == .success else { Darwin.close(peer); continue }
                 DispatchQueue.global(qos: .utility).async {
                     defer { Darwin.close(peer); self.capacity.signal() }
@@ -740,8 +1344,6 @@ private final class HelperServer {
     }
 
     private func handle(_ fd: Int32) {
-        var peerUID: uid_t = 0; var peerGID: gid_t = 0
-        guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == uid || peerUID == 0 else { return }
         // Darwin accept() inherits O_NONBLOCK from the listener. This handler
         // uses bounded blocking reads, so clear that flag before receiving.
         let flags = fcntl(fd, F_GETFL)
@@ -750,8 +1352,7 @@ private final class HelperServer {
         var noSignal: Int32 = 1
         guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
               setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0,
-              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { return }
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return }
         let began = ProcessInfo.processInfo.systemUptime
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 2048)
@@ -785,42 +1386,142 @@ private final class HelperServer {
     func stop() { source?.cancel(); source = nil; _ = unlink(RouteHelperLocation.socketPath) }
 }
 
+private enum RIBFixtureBuilder {
+    static func pad4(_ bytes: [UInt8]) -> [UInt8] {
+        let step = max(4, (bytes.count + 3) & ~3)
+        return bytes + [UInt8](repeating: 0, count: step - bytes.count)
+    }
+
+    static func sockaddrIn(_ octets: [UInt8]) -> [UInt8] {
+        [16, UInt8(AF_INET), 0, 0] + octets + [0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    static func sockaddrIn6(_ bytes: [UInt8], scopeID: UInt32 = 0) -> [UInt8] {
+        var result: [UInt8] = [28, UInt8(AF_INET6), 0, 0, 0, 0, 0, 0] + bytes
+        var scope = scopeID
+        withUnsafeBytes(of: &scope) { result.append(contentsOf: $0) }
+        return result
+    }
+
+    static func sockaddrLink() -> [UInt8] {
+        [20, UInt8(AF_LINK), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    static func record(flags: Int32, index: UInt16, dst: [UInt8]?, gw: [UInt8]?, mask: [UInt8]?) -> Data {
+        var addrs: Int32 = 0
+        var payload: [UInt8] = []
+        if let dst { addrs |= Int32(RTA_DST); payload += pad4(dst) }
+        if let gw { addrs |= Int32(RTA_GATEWAY); payload += pad4(gw) }
+        if let mask { addrs |= Int32(RTA_NETMASK); payload += pad4(mask) }
+        var hdr = rt_msghdr2()
+        hdr.rtm_msglen = UInt16(MemoryLayout<rt_msghdr2>.size + payload.count)
+        hdr.rtm_version = UInt8(RTM_VERSION)
+        hdr.rtm_type = UInt8(RTM_GET2)
+        hdr.rtm_index = index
+        hdr.rtm_flags = flags
+        hdr.rtm_addrs = addrs
+        var out = Data()
+        withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
+        out.append(contentsOf: payload)
+        return out
+    }
+}
+
 private func helperSelfTest() throws {
-    let fixture = """
-    Routing tables
-    Internet:
-    Destination        Gateway            Flags        Netif Expire
-    default            192.0.2.1          UGScg          en0
-    default            192.0.2.1          UGScI2         en0
-    default            link#14            UGScI          ppp0
-    default            link#15            UScI           utun1
-    0/1                link#12            USc2           utun8
-    128.0/1            link#12            USc2           utun8
-    192.0.2/24         link#4             UCS            en0
-    """
-    let routes = try RouteTableParser.parse(fixture, family: .ipv4)
-    guard routes.count == 6, routes.filter({ $0.helperMarker }).count == 3,
-          routes.filter({ $0.spec.isSplit }).count == 2,
-          routes.filter({ $0.spec.isDefault && $0.spec.gateway == nil }).map(\.spec.interface) == ["ppp0", "utun1"],
-          routes.first?.spec.gateway == "192.0.2.1",
-          IPAddress.normalize("fe80::1%en0", family: .ipv6) == "fe80::1" else {
-        throw HelperFailure.invalid("Routing table adapter self-test failed.")
+    let ifMap: [UInt16: String] = [4: "en0", 12: "utun8", 14: "ppp0", 15: "utun1"]
+    var rib = Data()
+    // 1. Ordinary IPv4 default with zero-length mask (sa_len == 0).
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_PRCLONING, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrIn([192, 0, 2, 1]),
+        mask: []))
+    // 2. Scoped marked IPv4 default.
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_IFSCOPE | RTF_PROTO2, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrIn([192, 0, 2, 1]),
+        mask: []))
+    // 3. Truncated 0xff-family mask for 128.0.0.0/1 (sa_len == 5, byte[4] == 0x80).
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_STATIC | RTF_PROTO2, index: 12,
+        dst: RIBFixtureBuilder.sockaddrIn([128, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: [5, 0xff, 0, 0, 0x80]))
+    // 4. RTF_GATEWAY + AF_LINK (ppp0 default).
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_IFSCOPE, index: 14,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: []))
+    // 5. RTF_HOST zero-address route must NOT be treated as 0.0.0.0/0.
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_HOST, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: nil))
+    // 6. RTF_BLACKHOLE in 0.0.0.0/1 slot must be preserved as unusable (not discarded).
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_STATIC | RTF_BLACKHOLE, index: 15,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: [5, 0xff, 0, 0, 0x80]))
+    // 7. IPv6 default with KAME embedded link-local scope matching rtm_index=4 (0x00, 0x04).
+    let fe80Embedded: [UInt8] = [0xfe, 0x80, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_IFSCOPE | RTF_PROTO2, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn6([UInt8](repeating: 0, count: 16)),
+        gw: RIBFixtureBuilder.sockaddrIn6(fe80Embedded, scopeID: 0),
+        mask: []))
+    // 8. IPv6 default with contradictory embedded scope (0x00, 0x09) vs rtm_index=4 -> unusable.
+    let fe80BadScope: [UInt8] = [0xfe, 0x80, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn6([UInt8](repeating: 0, count: 16)),
+        gw: RIBFixtureBuilder.sockaddrIn6(fe80BadScope, scopeID: 0),
+        mask: []))
+    // 9. IPv6 8000::/1 with truncated 0xff-family mask (sa_len == 9, byte[8] == 0x80).
+    var dst8000 = [UInt8](repeating: 0, count: 16); dst8000[0] = 0x80
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_STATIC | RTF_PROTO2, index: 12,
+        dst: RIBFixtureBuilder.sockaddrIn6(dst8000),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: [9, 0xff, 0, 0, 0, 0, 0, 0, 0x80]))
+    // 10. RTF_GATEWAY + AF_LINK on a /1 split must be marked unusable (never impersonates -iface split).
+    rib.append(RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_PROTO2, index: 12,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: [5, 0xff, 0, 0, 0x80]))
+
+    // Verify nonzero-index Data slices parse identically without trapping.
+    let prefixed = Data([0xAA, 0xBB]) + rib
+    let sliced = prefixed[2...]
+    let parsed = try DarwinRIBReader.parse(sliced) { ifMap[$0] }
+    guard parsed.count == 9 else {
+        throw HelperFailure.invalid("Binary RIB fixture count mismatch: got \(parsed.count).")
     }
-    let ipv6 = """
-    Internet6:
-    Destination        Gateway            Flags        Netif Expire
-    default            fe80::1%en0        UGcI2          en0
-    default            fe80::%utun1       UGcIg          utun1
-    default            link#14            UGcI           ppp0
-    ::/1               link#12            USc2           utun8
-    8000::/1           link#12            USc2           utun8
-    """
-    let routes6 = try RouteTableParser.parse(ipv6, family: .ipv6)
-    guard routes6.count == 5,
-          routes6.contains(where: { $0.spec == RouteSpec(family: .ipv6, prefix: "default", gateway: "fe80::", interface: "utun1", scoped: true) }),
-          routes6.contains(where: { $0.spec.interface == "ppp0" && $0.spec.gateway == nil }) else {
-        throw HelperFailure.invalid("IPv6 adapter self-test failed.")
+    guard parsed.contains(where: { $0.usable && !$0.helperMarker && $0.spec == RouteSpec(family: .ipv4, prefix: "0.0.0.0/0", gateway: "192.0.2.1", interface: "en0", scoped: false) }),
+          parsed.contains(where: { $0.usable && $0.helperMarker && $0.spec == RouteSpec(family: .ipv4, prefix: "0.0.0.0/0", gateway: "192.0.2.1", interface: "en0", scoped: true) }),
+          parsed.contains(where: { $0.usable && $0.helperMarker && $0.spec == RouteSpec(family: .ipv4, prefix: "128.0.0.0/1", gateway: nil, interface: "utun8", scoped: false) }),
+          parsed.contains(where: { $0.usable && $0.spec == RouteSpec(family: .ipv4, prefix: "0.0.0.0/0", gateway: nil, interface: "ppp0", scoped: true) }),
+          parsed.contains(where: { !$0.usable && $0.spec.prefix == "0.0.0.0/1" && $0.spec.interface == "utun1" }),
+          parsed.contains(where: { !$0.usable && !$0.helperMarker && $0.spec.prefix == "0.0.0.0/1" && $0.spec.interface == "utun8" }),
+          parsed.contains(where: { $0.usable && $0.helperMarker && $0.spec == RouteSpec(family: .ipv6, prefix: "::/0", gateway: "fe80::1", interface: "en0", scoped: true) }),
+          parsed.contains(where: { !$0.usable && $0.spec.family == .ipv6 && $0.spec.isDefault && !$0.spec.scoped }),
+          parsed.contains(where: { $0.usable && $0.helperMarker && $0.spec == RouteSpec(family: .ipv6, prefix: "8000::/1", gateway: nil, interface: "utun8", scoped: false) }) else {
+        throw HelperFailure.invalid("Binary RIB fixture assertions failed.")
     }
+
+    // Unresolved interface index on a scoped route must fail closed.
+    var rejectedScopedUnknown = false
+    do {
+        let badScoped = RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_IFSCOPE, index: 99,
+            dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+            gw: RIBFixtureBuilder.sockaddrIn([192, 0, 2, 1]), mask: [])
+        _ = try DarwinRIBReader.parse(badScoped) { ifMap[$0] }
+    } catch { rejectedScopedUnknown = true }
+    guard rejectedScopedUnknown else { throw HelperFailure.invalid("Unresolved scoped interface did not fail closed.") }
+
+    // Malformed/truncated RIB must fail rather than return an empty table.
+    let truncated = Data(rib.prefix(20))
+    var rejectedTruncated = false
+    do { _ = try DarwinRIBReader.parse(truncated) { ifMap[$0] } } catch { rejectedTruncated = true }
+    guard rejectedTruncated else { throw HelperFailure.invalid("Truncated RIB dump was not rejected.") }
+
+    // Live read-only sysctl(NET_RT_DUMP2) smoke check on this Mac.
+    _ = try DarwinRIBReader.readCurrent()
+
     var addresses = [
         InterfaceAddress(name: "en0", family: .ipv6, address: "fe80::1", up: true),
         InterfaceAddress(name: "en0", family: .ipv6, address: "febf::1", up: true),
@@ -835,39 +1536,50 @@ private func helperSelfTest() throws {
         throw HelperFailure.invalid("Usable physical IPv6 address was ignored.")
     }
 
-    let peerFixtures = [
-        (#"{"BackendState":"Running"}"#, true),
-        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true}}}"#, true),
-        (#"{"BackendState":"Running","Peer":{"a":{"AllowedIPs":["0.0.0.0/0"]}}}"#, true),
-        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":[]}}}"#, false),
-        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":["0.0.0.0/0"]},"b":{"ExitNode":false,"AllowedIPs":["::/0"]}}}"#, false),
-        (#"{"BackendState":"Running","Peer":{"a":{"ExitNode":true,"AllowedIPs":["0.0.0.0/0","::/0"]}}}"#, true)
+    let prefsID = try JSONDecoder().decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true,"ExitNodeID":"node-a"}"#.utf8))
+    let peerFixtures: [(String, Bool)] = [
+        (#"{"BackendState":"Running"}"#, false),
+        (#"{"BackendState":"Running","Peer":{"a":{"ID":"node-a","ExitNode":true}}}"#, false),
+        (#"{"BackendState":"Running","Peer":{"a":{"ID":"node-a","ExitNode":true,"AllowedIPs":["0.0.0.0/0"]}}}"#, false),
+        (#"{"BackendState":"Running","Peer":{"a":{"ID":"node-a","ExitNode":true,"AllowedIPs":["0.0.0.0/0","::/0"]}}}"#, true),
+        // Contradiction 1: prefs select node-a, but only node-b is marked ExitNode=true with ::/0.
+        (#"{"BackendState":"Running","Peer":{"b":{"ID":"node-b","ExitNode":true,"AllowedIPs":["0.0.0.0/0","::/0"]}}}"#, false),
+        // Contradiction 2: node-a has ::/0 but ExitNode=false while node-b is ExitNode=true.
+        (#"{"BackendState":"Running","Peer":{"a":{"ID":"node-a","ExitNode":false,"AllowedIPs":["0.0.0.0/0","::/0"]},"b":{"ID":"node-b","ExitNode":true,"AllowedIPs":["0.0.0.0/0"]}}}"#, false)
     ]
     for (json, expected) in peerFixtures {
-        guard try JSONDecoder().decode(HelperDaemonStatus.self, from: Data(json.utf8)).exitNodeAllowsIPv6 == expected else {
+        guard try JSONDecoder().decode(HelperDaemonStatus.self, from: Data(json.utf8)).exitNodeAllowsIPv6(prefs: prefsID) == expected else {
             throw HelperFailure.invalid("Exit Node AllowedIPs self-test failed.")
         }
     }
 
     let path = PhysicalPath(family: .ipv4, gateway: "192.0.2.1", interface: "en0")
-    var journal = HelperJournal(enabled: true, wasManaging: true)
-    journal.finishRecoveryIfSettled(deselected: true, expired: false, paths: [path], observed: [])
+    var journal = HelperJournal(enabled: true, wasManaging: true, recoveryUntilWall: Date().timeIntervalSince1970 + 30)
+    // Empty physical paths must never falsely settle recovery.
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [], observed: parsed)
+    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with empty physical paths.") }
+    // Unstabilized tick must retain recovery window even when default appears present.
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: false, expired: false, paths: [path], observed: parsed)
+    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended before stabilization window elapsed.") }
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: [])
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with a missing default.") }
-    journal.finishRecoveryIfSettled(deselected: true, expired: false, paths: [path], observed: routes)
-    guard !journal.wasManaging else { throw HelperFailure.invalid("Observed defaults did not finish recovery.") }
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: parsed)
+    guard !journal.wasManaging && journal.recoveryUntilWall == nil else {
+        throw HelperFailure.invalid("Stabilized observed defaults did not finish recovery.")
+    }
     journal.wasManaging = true
-    journal.finishRecoveryIfSettled(deselected: false, expired: true, paths: [path], observed: [])
-    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended without a confirmed clear or disable.") }
     journal.enabled = false
-    journal.finishRecoveryIfSettled(deselected: false, expired: true, paths: [path], observed: [])
+    journal.finishRecoveryIfSettled(deselected: false, stabilized: false, expired: true, paths: [path], observed: [])
     guard !journal.wasManaging else { throw HelperFailure.invalid("Disabled recovery did not expire.") }
 
     guard HelperLog.singleLine("a\r\nb\t\u{1b}\u{2028}x", limit: 7) == "a  b   " else {
         throw HelperFailure.invalid("Log bounds or single-line sanitization failed.")
     }
-    let legacy = try JSONEncoder().encode(RouteHelperStatus())
-    guard try JSONDecoder().decode(RouteHelperStatus.self, from: legacy).helperVersion == nil else {
-        throw HelperFailure.invalid("Versionless helper status failed to decode.")
+    // Verify v2.4 <-> v2.5 backward compatibility of RouteHelperStatus.
+    let v24JSON = Data(#"{"protocolVersion":1,"enabled":true,"phase":"partial","message":"legacy","ipv4Active":true,"ipv6Active":false,"updatedAt":123}"#.utf8)
+    let decodedV24 = try JSONDecoder().decode(RouteHelperStatus.self, from: v24JSON)
+    guard decodedV24.helperVersion == nil && decodedV24.physicalIPv6Observed == nil && decodedV24.tailscaleDefaultResolverObserved == nil else {
+        throw HelperFailure.invalid("v2.4 helper status failed to decode cleanly.")
     }
     let request = try JSONDecoder().decode(RouteHelperRequest.self, from: Data("{\"version\":1,\"action\":\"status\"}".utf8))
     guard request.action == .status else { throw HelperFailure.invalid("Protocol self-test failed.") }
@@ -878,7 +1590,11 @@ private func helperSelfTest() throws {
     guard try SecureFiles.info(temporary.path).st_mode & 0o777 == 0o755 else {
         throw HelperFailure.invalid("Socket directory is not traversable by the GUI user.")
     }
-    print("PASS: helper protocol, route parser, IPv6 egress gating, recovery journal, logging and socket directory permissions")
+    // Verify real macOS /var/run parent traversal (0775 root:daemon) succeeds for both socket locations.
+    let socketDirectory = URL(fileURLWithPath: RouteHelperLocation.socketPath).deletingLastPathComponent().path
+    try SecureFiles.trustedParents(of: socketDirectory)
+    try SecureFiles.trustedParents(of: "/var/run/tailscaled.socket")
+    print("PASS: helper protocol, binary RIB parser, IPv6 egress gating, recovery journal, logging and socket directory permissions")
 }
 
 @main
@@ -910,7 +1626,7 @@ private struct TrayscaleRouteHelperMain {
             let adapter = MacRoutingAdapter(configuration: configuration)
             if mode == "checkUninstall" {
                 if FileManager.default.fileExists(atPath: configuration.tailscaleSocket) {
-                    let observation = try adapter.daemon()
+                    let observation = try adapter.daemon(generation: { 0 })
                     guard !(observation.running && observation.selected) else {
                         throw HelperFailure.invalid("Clear the selected Exit Node before uninstalling the routing helper.")
                     }
@@ -937,14 +1653,21 @@ private struct TrayscaleRouteHelperMain {
             let client = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: configuration.tailscaleSocket), executor: adapter.executor)
             let watcher = TailscaleBusWatcher(client: client, executor: adapter.executor,
                 beforeConnection: { try SecureFiles.validateDaemonSocket(configuration.tailscaleSocket) })
-            watcher.onEvent = { _ in controller.schedule() }
-            watcher.onError = { _ in controller.schedule(after: 1) }
+            watcher.onEvent = { event in controller.noteDaemonEvent(event) }
+            watcher.onError = { _ in controller.noteDaemonStreamError() }
             // Validate each explicit start as well as every status/prefs query.
             let refreshWatcher = {
                 if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil { watcher.start() }
                 else { watcher.stop() }
             }
             refreshWatcher()
+            let power = PowerObserver()
+            power.onWake = {
+                watcher.stop()
+                refreshWatcher()
+                controller.noteSystemWake()
+            }
+            power.start()
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
             timer.schedule(deadline: .now() + 1, repeating: 15, leeway: .milliseconds(500))
             timer.setEventHandler { controller.schedule(); refreshWatcher() }
@@ -954,7 +1677,7 @@ private struct TrayscaleRouteHelperMain {
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
                 source.setEventHandler {
-                    server.stop(); observer.stop(); watcher.stop(); timer.cancel()
+                    server.stop(); observer.stop(); power.stop(); watcher.stop(); timer.cancel()
                     controller.shutdown { clean in
                         adapter.executor.cancelAllAndWait(timeout: 1)
                         HelperLog.write("Routing service stopped (clean=\(clean)).")
@@ -964,7 +1687,7 @@ private struct TrayscaleRouteHelperMain {
                 source.resume(); signals.append(source)
             }
             controller.schedule()
-            withExtendedLifetime((server, observer, watcher, timer, signals)) { dispatchMain() }
+            withExtendedLifetime((server, observer, power, watcher, timer, signals)) { dispatchMain() }
         } catch {
             HelperLog.write("Trayscale routing helper: " + error.localizedDescription)
             exit(1)

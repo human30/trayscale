@@ -133,6 +133,8 @@ struct CommandResult {
     // Truncating diagnostic output does not undo a successful external action.
     // JSON consumers additionally reject outputTruncated before decoding.
     var succeeded: Bool { exitCode == 0 && !timedOut && !cancelled }
+    // curl exit code 28 is CURLE_OPERATION_TIMEDOUT.
+    var isTransientTimeout: Bool { timedOut || exitCode == 28 }
 
     var failureMessage: String {
         if cancelled { return "Operation cancelled." }
@@ -402,6 +404,77 @@ final class ProcessExecutor {
     }
 }
 
+// MARK: - IP and formatting utilities
+
+enum TailscaleNetworkHelpers {
+    static func isValidIP(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 64,
+              value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
+        var storage = [UInt8](repeating: 0, count: 16)
+        let af = value.contains(":") ? AF_INET6 : AF_INET
+        return value.withCString { src in
+            storage.withUnsafeMutableBytes { inet_pton(af, src, $0.baseAddress!) == 1 }
+        }
+    }
+
+    static func extractHost(from endpoint: String) -> String? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            return isValidIP(host) ? host : nil
+        }
+        if isValidIP(trimmed) { return trimmed }
+        guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+        let host = String(trimmed[..<colon])
+        return isValidIP(host) ? host : nil
+    }
+
+    static func isPublicIP(_ ip: String) -> Bool {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if !ip.contains(":") {
+            let ok = ip.withCString { src in
+                bytes.withUnsafeMutableBytes { inet_pton(AF_INET, src, $0.baseAddress!) == 1 }
+            }
+            guard ok else { return false }
+            let a = bytes[0], b = bytes[1]
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 100 && (b >= 64 && b <= 127) { return false } // CGNAT / Tailscale
+            if a == 169 && b == 254 { return false } // link-local
+            if a == 172 && (b >= 16 && b <= 31) { return false } // RFC1918
+            if a == 192 && b == 168 { return false } // RFC1918
+            if a >= 224 { return false } // multicast / reserved
+            return true
+        }
+        let ok = ip.withCString { src in
+            bytes.withUnsafeMutableBytes { inet_pton(AF_INET6, src, $0.baseAddress!) == 1 }
+        }
+        guard ok else { return false }
+        // Only global unicast (2000::/3) is treated as public IPv6.
+        return (bytes[0] & 0xe0) == 0x20
+    }
+
+    static func formatBytes(_ count: Int64) -> String {
+        let value = Double(max(0, count))
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var scaled = value
+        var idx = 0
+        while scaled >= 1024 && idx < units.count - 1 {
+            scaled /= 1024
+            idx += 1
+        }
+        if idx == 0 { return "\(Int64(scaled)) B" }
+        return String(format: scaled >= 100 ? "%.0f %@" : "%.1f %@", scaled, units[idx])
+    }
+
+    static func isValidProfileID(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 32 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+}
+
 // MARK: - Tailscale JSON models
 
 struct PeerLocation: Decodable {
@@ -411,29 +484,52 @@ struct PeerLocation: Decodable {
 }
 
 struct PeerInfo: Decodable {
+    let id: String?
     let hostName: String
     let dnsName: String?
+    let os: String?
     let tailscaleIPs: [String]?
+    let curAddr: String?
+    let addrs: [String]?
+    let relay: String?
     let userID: Int64?
     let online: Bool?
+    let active: Bool?
+    let rxBytes: Int64?
+    let txBytes: Int64?
+    let lastSeen: String?
+    let tags: [String]?
     let exitNode: Bool?
     let exitNodeOption: Bool?
     let location: PeerLocation?
     let taildropTarget: Int?
 
     enum CodingKeys: String, CodingKey {
-        case hostName = "HostName", dnsName = "DNSName", tailscaleIPs = "TailscaleIPs"
-        case userID = "UserID", online = "Online", exitNode = "ExitNode"
-        case exitNodeOption = "ExitNodeOption", location = "Location", taildropTarget = "TaildropTarget"
+        case id = "ID", hostName = "HostName", dnsName = "DNSName", os = "OS"
+        case tailscaleIPs = "TailscaleIPs", curAddr = "CurAddr", addrs = "Addrs", relay = "Relay"
+        case userID = "UserID", online = "Online", active = "Active"
+        case rxBytes = "RxBytes", txBytes = "TxBytes", lastSeen = "LastSeen", tags = "Tags"
+        case exitNode = "ExitNode", exitNodeOption = "ExitNodeOption"
+        case location = "Location", taildropTarget = "TaildropTarget"
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decodeIfPresent(String.self, forKey: .id)
         hostName = try values.decodeIfPresent(String.self, forKey: .hostName) ?? "Unnamed Device"
         dnsName = try values.decodeIfPresent(String.self, forKey: .dnsName)
+        os = try values.decodeIfPresent(String.self, forKey: .os)
         tailscaleIPs = try values.decodeIfPresent([String].self, forKey: .tailscaleIPs)
+        curAddr = try values.decodeIfPresent(String.self, forKey: .curAddr)
+        addrs = try values.decodeIfPresent([String].self, forKey: .addrs)
+        relay = try values.decodeIfPresent(String.self, forKey: .relay)
         userID = try values.decodeIfPresent(Int64.self, forKey: .userID)
         online = try values.decodeIfPresent(Bool.self, forKey: .online)
+        active = try values.decodeIfPresent(Bool.self, forKey: .active)
+        rxBytes = try values.decodeIfPresent(Int64.self, forKey: .rxBytes)
+        txBytes = try values.decodeIfPresent(Int64.self, forKey: .txBytes)
+        lastSeen = try values.decodeIfPresent(String.self, forKey: .lastSeen)
+        tags = try values.decodeIfPresent([String].self, forKey: .tags)
         exitNode = try values.decodeIfPresent(Bool.self, forKey: .exitNode)
         exitNodeOption = try values.decodeIfPresent(Bool.self, forKey: .exitNodeOption)
         location = try values.decodeIfPresent(PeerLocation.self, forKey: .location)
@@ -448,7 +544,54 @@ struct PeerInfo: Decodable {
         }
         return hostName
     }
-    var primaryAddress: String { tailscaleIPs?.first ?? displayName }
+    var primaryAddress: String { ipv4Address ?? tailscaleIPs?.first ?? displayName }
+    var ipv4Address: String? { tailscaleIPs?.first { !$0.contains(":") && TailscaleNetworkHelpers.isValidIP($0) } }
+    var ipv6Address: String? { tailscaleIPs?.first { $0.contains(":") && TailscaleNetworkHelpers.isValidIP($0) } }
+    var magicDNSName: String? {
+        guard let raw = dnsName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")), !raw.isEmpty else { return nil }
+        return raw
+    }
+    var publicIP: String? {
+        if let cur = curAddr, let host = TailscaleNetworkHelpers.extractHost(from: cur),
+           TailscaleNetworkHelpers.isPublicIP(host) {
+            return host
+        }
+        for candidate in addrs ?? [] {
+            if let host = TailscaleNetworkHelpers.extractHost(from: candidate),
+               TailscaleNetworkHelpers.isPublicIP(host) {
+                return host
+            }
+        }
+        return nil
+    }
+    var connectionSummary: String {
+        let osPrefix = (os?.isEmpty == false) ? "\(os!) · " : ""
+        if let cur = curAddr, !cur.isEmpty { return "\(osPrefix)Direct (\(cur))" }
+        if online == true {
+            if let r = relay, !r.isEmpty { return "\(osPrefix)DERP (\(r))" }
+            return "\(osPrefix)Online"
+        }
+        return "\(osPrefix)Offline"
+    }
+    var trafficSummary: String? {
+        let rx = rxBytes ?? 0
+        let tx = txBytes ?? 0
+        guard rx > 0 || tx > 0 else { return nil }
+        return "Rx \(TailscaleNetworkHelpers.formatBytes(rx)) · Tx \(TailscaleNetworkHelpers.formatBytes(tx))"
+    }
+    var isSSHCapable: Bool {
+        guard online == true else { return false }
+        let lowered = (os ?? "").lowercased()
+        return !["ios", "android", "tvos", "watchos"].contains(lowered)
+    }
+    var sshTarget: String? {
+        if let dns = magicDNSName, dns.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 46
+        }) {
+            return dns
+        }
+        return ipv4Address
+    }
     var exitNodeLabel: String {
         if let country = location?.country, let city = location?.city {
             return "\(displayName) (\(country), \(city))"
@@ -473,25 +616,41 @@ struct PeerInfo: Decodable {
     }
 }
 
+struct TailnetInfo: Decodable {
+    let name: String?
+    let magicDNSSuffix: String?
+    enum CodingKeys: String, CodingKey {
+        case name = "Name", magicDNSSuffix = "MagicDNSSuffix"
+    }
+}
+
 struct TailscaleStatus: Decodable {
     let backendState: String
     let selfNode: PeerInfo?
     let peer: [String: PeerInfo]?
     let authURL: String?
+    let health: [String]?
+    let magicDNSSuffix: String?
+    let currentTailnet: TailnetInfo?
     enum CodingKeys: String, CodingKey {
         case backendState = "BackendState", selfNode = "Self", peer = "Peer", authURL = "AuthURL"
+        case health = "Health", magicDNSSuffix = "MagicDNSSuffix", currentTailnet = "CurrentTailnet"
     }
 }
 
 struct DaemonPreferences: Decodable {
     let wantRunning: Bool?
+    let corpDNS: Bool?
+    let routeAll: Bool?
     let exitNodeAllowLANAccess: Bool?
     let exitNodeID: String?
     let exitNodeIP: String?
+    let autoExitNode: String?
     let advertiseRoutes: [String]?
     enum CodingKeys: String, CodingKey {
-        case wantRunning = "WantRunning", exitNodeAllowLANAccess = "ExitNodeAllowLANAccess"
-        case exitNodeID = "ExitNodeID", exitNodeIP = "ExitNodeIP"
+        case wantRunning = "WantRunning", corpDNS = "CorpDNS", routeAll = "RouteAll"
+        case exitNodeAllowLANAccess = "ExitNodeAllowLANAccess"
+        case exitNodeID = "ExitNodeID", exitNodeIP = "ExitNodeIP", autoExitNode = "AutoExitNode"
         case advertiseRoutes = "AdvertiseRoutes"
     }
     var advertisesExitNode: Bool {
@@ -499,9 +658,78 @@ struct DaemonPreferences: Decodable {
     }
     var hasExitNode: Bool {
         if let id = exitNodeID, !id.isEmpty { return true }
+        if let auto = autoExitNode, !auto.isEmpty { return true }
         guard let ip = exitNodeIP else { return false }
         return !ip.isEmpty && ip != "0.0.0.0" && ip != "::" && ip != "invalid IP"
     }
+}
+
+struct PingResult: Decodable {
+    let ip: String?
+    let nodeIP: String?
+    let nodeName: String?
+    let err: String?
+    let latencySeconds: Double?
+    let endpoint: String?
+    let peerRelay: String?
+    let derpRegionCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ip = "IP", nodeIP = "NodeIP", nodeName = "NodeName", err = "Err"
+        case latencySeconds = "LatencySeconds", endpoint = "Endpoint"
+        case peerRelay = "PeerRelay", derpRegionCode = "DERPRegionCode"
+    }
+
+    var formattedSummary: String {
+        if let err, !err.isEmpty { return "Failed: \(diagnosticText(err))" }
+        let ms = latencySeconds.map { String(format: "%.1f ms", $0 * 1000.0) } ?? "OK"
+        if let ep = endpoint, !ep.isEmpty { return "\(ms) · Direct (\(ep))" }
+        if let relay = peerRelay, !relay.isEmpty { return "\(ms) · Peer Relay (\(relay))" }
+        if let derp = derpRegionCode, !derp.isEmpty { return "\(ms) · DERP (\(derp))" }
+        return ms
+    }
+}
+
+struct TailscaleProfile: Decodable {
+    struct NetworkProfileInfo: Decodable {
+        let magicDNSName: String?
+        let domainName: String?
+        let displayName: String?
+        enum CodingKeys: String, CodingKey {
+            case magicDNSName = "MagicDNSName", domainName = "DomainName", displayName = "DisplayName"
+        }
+    }
+    struct UserProfileInfo: Decodable {
+        let loginName: String?
+        let displayName: String?
+        enum CodingKeys: String, CodingKey {
+            case loginName = "LoginName", displayName = "DisplayName"
+        }
+    }
+    let id: String
+    let name: String?
+    let networkProfile: NetworkProfileInfo?
+    let userProfile: UserProfileInfo?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "ID", name = "Name", networkProfile = "NetworkProfile", userProfile = "UserProfile"
+    }
+
+    var displayLabel: String {
+        let tailnet = networkProfile?.displayName ?? networkProfile?.domainName ?? networkProfile?.magicDNSName
+        let account = userProfile?.loginName ?? name ?? id
+        if let tailnet, !tailnet.isEmpty, tailnet != account {
+            return "\(account) (\(tailnet))"
+        }
+        return account
+    }
+}
+
+struct EgressCheckResult {
+    let ipv4: String?
+    let ipv6: String?
+    let ipv4Error: String?
+    let ipv6Error: String?
 }
 
 typealias Preferences = DaemonPreferences
@@ -579,9 +807,49 @@ final class TailscaleClient {
 
     func waitingFiles(waitSeconds: Int = 0, cancellation: CancellationToken? = nil) throws -> [WaitingFile] {
         let wait = max(0, min(waitSeconds, 60))
+        // Give tailscaled generous headroom past waitsec (especially across brief
+        // macOS wake/rebind stalls) so curl does not prematurely hit exit code 28.
+        let headroom = wait > 0 ? 15 : 8
         let data = try request(path: "/localapi/v0/files/?waitsec=\(wait)",
-                               timeout: TimeInterval(wait + 8), cancellation: cancellation)
+                               timeout: TimeInterval(wait + headroom), cancellation: cancellation)
         return try decode(Optional<[WaitingFile]>.self, from: data, label: "inbox") ?? []
+    }
+
+    func ping(ip: String, cancellation: CancellationToken? = nil) throws -> PingResult {
+        guard TailscaleNetworkHelpers.isValidIP(ip) else {
+            throw TailscaleClientError.invalidResponse("Invalid Tailscale peer IP address for ping.")
+        }
+        let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ip
+        let data = try request(path: "/localapi/v0/ping?ip=\(encoded)&type=disco",
+                               method: "POST", timeout: 8, cancellation: cancellation)
+        return try decode(PingResult.self, from: data, label: "ping")
+    }
+
+    func profiles() throws -> [TailscaleProfile] {
+        let data = try request(path: "/localapi/v0/profiles/", timeout: 5, cancellation: nil)
+        return try decode(Optional<[TailscaleProfile]>.self, from: data, label: "profiles") ?? []
+    }
+
+    func currentProfile() throws -> TailscaleProfile? {
+        let data = try request(path: "/localapi/v0/profiles/current", timeout: 5, cancellation: nil)
+        return try decode(Optional<TailscaleProfile>.self, from: data, label: "current profile")
+    }
+
+    // Explicitly on-demand only; never invoked automatically in the background.
+    func checkEgressIP(cancellation: CancellationToken? = nil) -> EgressCheckResult {
+        func probe(flag: String, url: String) -> (String?, String?) {
+            let result = executor.run(executable: "/usr/bin/curl", arguments: [
+                "--disable", "--silent", "--show-error", "--fail", "--max-time", "6", flag, url
+            ], timeout: 8, cancellation: cancellation)
+            if result.cancelled { return (nil, "Cancelled") }
+            guard result.succeeded else { return (nil, result.failureMessage) }
+            let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard TailscaleNetworkHelpers.isValidIP(trimmed) else { return (nil, "Invalid IP response") }
+            return (trimmed, nil)
+        }
+        let (v4, v4Err) = probe(flag: "-4", url: "https://api.ipify.org")
+        let (v6, v6Err) = probe(flag: "-6", url: "https://api64.ipify.org")
+        return EgressCheckResult(ipv4: v4, ipv6: v6, ipv4Error: v4Err, ipv6Error: v6Err)
     }
 
     fileprivate func curlArguments() -> [String] {
@@ -591,8 +859,11 @@ final class TailscaleClient {
          "--unix-socket", configuration.socketPath, "--connect-timeout", "5"]
     }
 
-    private func request(path: String, timeout: TimeInterval, cancellation: CancellationToken?) throws -> Data {
-        let result = executor.run(executable: "/usr/bin/curl", arguments: curlArguments() + [
+    private func request(path: String, method: String = "GET", timeout: TimeInterval,
+                         cancellation: CancellationToken?) throws -> Data {
+        var extra: [String] = []
+        if method != "GET" { extra += ["-X", method] }
+        let result = executor.run(executable: "/usr/bin/curl", arguments: curlArguments() + extra + [
             "--max-time", String(timeout), "--write-out", statusMarker + "%{http_code}\n",
             "http://local-tailscaled.sock" + path
         ], timeout: timeout + 2, cancellation: cancellation)

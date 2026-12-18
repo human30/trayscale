@@ -1,4 +1,26 @@
-# Trayscale v2.4.0 validation
+# Trayscale v2.5.0 validation
+
+This release hardens opt-in **Managed Exit Routing** with per-family IPv4/IPv6 conflict isolation, native Darwin `sysctl(NET_RT_DUMP2)` RIB observation, pre-delete reobservation, IOKit sleep/wake handling, read-only DNS advisories, mutual-exclusion Exit Node UI guards, and real-Mac `/private/var/run` (`0775 root:daemon`) runtime path handling.
+
+## Local & live Mac verification (v2.5.0)
+
+Verified on December 18, 2026, on arm64 macOS 27.2.1 (`26B131`) with Homebrew `tailscale` 1.106.5 / `tailscaled` 1.106.4 (`/var/run/tailscaled.socket`, `OperatorUser` configured, `CorpDNS: true`):
+
+| Check | Result |
+|---|---|
+| `bash script/test.sh` | Passed shell syntax, 15 mocked app installer tests, 16 mocked helper installer tests, Swift core tests, expanded per-family/backoff/unusable-slot route policy tests, and the native helper self-test (binary `rt_msghdr2` RIB fixtures + live `sysctl(NET_RT_DUMP2)` + live `/var/run` parent traversal). |
+| Build, signing, checksums | `bash install.sh --build-only` passed; `codesign --verify --strict` passed on `Trayscale.app` and `TrayscaleRouteHelper` (`2.5.0`); `shasum -a 256 -c SHA256SUMS` passed; zero Hangul syllables across all 23 tracked files. |
+| Live helper install & startup | `sudo /bin/bash .../install_route_helper.sh` installed and started `local.trayscale.routing`. Live test initially caught `/private/var/run` (`0775 root:daemon`) rejection in `SecureFiles.trustedDirectory`; fixed with exact canonical `/private/var/run` `wheel`/`daemon` non-world-writable check and re-verified (`control.sock` `0600`, `helperVersion: 2.5.0`, `phase: ready`). |
+| Live Exit Node activation | Selecting an Exit Node installed exactly `default <gw> UGS2cIg en0`, `0/1 US2cg utun0`, and `128.0/1 US2c utun0` alongside upstream `tailscaled`'s IPv6 `default link#15 UScg utun0` without triggering a false conflict. External IPv4 egress changed to the Exit Node's public IP; LAN gateway remained reachable; DNS resolution succeeded (`tailscaleDefaultResolverObserved: true`, `physicalIPv6Observed: false`, `phase: partial`). |
+| Live Exit Node peer switch | Switching to a second online Exit Node updated external IPv4 egress cleanly with no route conflict or connectivity drop. |
+| Live Exit Node clear (`#21395` recovery) | Running `tailscale set --exit-node=` cleared the Exit Node, removed all three `RTF_PROTO2` managed routes, preserved/restored `default <gw> UGScg en0`, returned helper status to `phase: ready`, and restored baseline external IPv4 egress. |
+| Live disable | Sending `disable` transitioned cleanly to `phase: disabled` with zero leftover `RTF_PROTO2` routes and intact ordinary IPv4 connectivity. |
+
+Remaining real-network scenarios still to test manually on applicable environments: dual-stack physical IPv6 underlay (link-local gateway `-ifscope`/`-ifp`), Wi-Fi/Ethernet interface handover, sleep/wake cycle, and explicit uninstall verification.
+
+---
+
+# Historical v2.4.0 validation
 
 This release merges opt-in **Managed Exit Routing** (separate privileged route helper keeping the official Tailscale CLI and daemon unchanged) onto `main`.
 

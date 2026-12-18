@@ -271,7 +271,7 @@ say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
 say 'Building optional routing helper (packaged only; no administrator changes)...'
 /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
     -sdk "$SDK_PATH" -target "$TASK_ARCH-apple-macosx13.0" \
-    -framework SystemConfiguration \
+    -framework SystemConfiguration -framework IOKit \
     "$ROOT_DIR/RoutePolicy.swift" "$ROOT_DIR/RouteHelperProtocol.swift" \
     "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/TrayscaleRouteHelper.swift" \
     -o "$CONTENTS/Resources/TrayscaleRouteHelper"
@@ -282,6 +282,15 @@ say 'Building optional routing helper (packaged only; no administrator changes).
 /usr/bin/codesign --force --sign - "$CONTENTS/Resources/TrayscaleRouteHelper"
 /usr/bin/codesign --verify --strict --verbose=1 "$CONTENTS/Resources/TrayscaleRouteHelper"
 
+ICON_CREATED=0
+if [ -f "$ROOT_DIR/script/generate_icon.swift" ] && [ -x /usr/bin/swift ] && [ -x /usr/bin/iconutil ]; then
+    if /usr/bin/swift "$ROOT_DIR/script/generate_icon.swift" "$WORK_DIR/AppIcon.iconset" >/dev/null 2>&1 &&
+       /usr/bin/iconutil -c icns "$WORK_DIR/AppIcon.iconset" -o "$CONTENTS/Resources/AppIcon.icns" >/dev/null 2>&1; then
+        /bin/chmod 644 "$CONTENTS/Resources/AppIcon.icns"
+        ICON_CREATED=1
+    fi
+fi
+
 INFO_PLIST="$CONTENTS/Info.plist"
 /usr/bin/plutil -create xml1 "$INFO_PLIST"
 plist_string() { /usr/bin/plutil -insert "$1" -string "$2" "$INFO_PLIST"; }
@@ -290,8 +299,9 @@ plist_string CFBundleIdentifier "$BUNDLE_ID"
 plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
-plist_string CFBundleShortVersionString 2.4.0
-plist_string CFBundleVersion 2.4.0
+if [ "$ICON_CREATED" -eq 1 ]; then plist_string CFBundleIconFile AppIcon; fi
+plist_string CFBundleShortVersionString 2.5.0
+plist_string CFBundleVersion 2.5.0
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'
