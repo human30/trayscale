@@ -28,13 +28,22 @@ struct RouteHelperStatus: Codable {
     var ipv6Conflict: Bool? = nil
     var tailscaleDefaultResolverObserved: Bool? = nil
     var dnsAdvisory: String? = nil
+    var observationSequence: UInt64? = nil
     var updatedAt: TimeInterval = Date().timeIntervalSince1970
 
     // A reconcile reply acknowledges the request with the *previous* snapshot.
     // Accept a subsequent observation only, even if the old one was recent.
     func observedSinceReconcile(previousUpdate: TimeInterval, now: TimeInterval) -> Bool {
+        observedSinceReconcile(previousUpdate: previousUpdate, previousSequence: nil, now: now)
+    }
+
+    func observedSinceReconcile(previousUpdate: TimeInterval, previousSequence: UInt64?, now: TimeInterval) -> Bool {
         let age = now - updatedAt
-        return updatedAt != previousUpdate && age >= -1 && age <= 5
+        guard age >= -1 && age <= 5 else { return false }
+        if let seq = observationSequence, let prevSeq = previousSequence {
+            return seq != prevSeq
+        }
+        return updatedAt != previousUpdate
     }
 }
 

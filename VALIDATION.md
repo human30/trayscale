@@ -1,3 +1,16 @@
+# Trayscale v2.6.0 validation
+
+## Native LocalAPI transport, preflight ordering, and helper hardening
+
+- Local `AF_UNIX` HTTP/1.1 fixture tests in `tests/CoreTests.swift` verify chunked transfer decoding (including bytewise framing, chunk extensions, split JSON across chunks, and trailers), `100 Continue` interim responses, `Content-Length` framing, HTTP request/response smuggling rejection (`Transfer-Encoding` + `Content-Length`), HTTP 403 JSON redaction, strict monotonic timeouts, self-pipe cancellation of blocked long-polls, `requireRootPeer` rejection of non-root socket peers, and live streaming through `TailscaleBusWatcher`.
+- IP validation fixtures additionally verify IPv6 canonicalization, RFC 9637 (`3fff::/20`), RFC 5180 (`2001:2::/48`), and ORCHID/ORCHIDv2 (`2001:10::/28`, `2001:20::/28`) exclusions, malformed MagicDNS SSH fallback, `PingResult.isLocalIP`, and canonical duplicate-IP Taildrop recipient rejection.
+- AppKit menu fixtures in `tests/MenuTests.swift` verify `ExitChoice.prepare` executes fail-fast identity and preference validation plus ping before requesting fresh helper route confirmation, rejects local-IP and negative-latency pings and self-IP collisions, accepts canonicalized IPv6 ping replies, sorts Exit Nodes active/online first, shows capability tooltips, and handles empty Exit Node lists.
+- Helper self-tests (`TrayscaleRouteHelper --self-test`) verify `PF_ROUTE` message filtering (suppressing host/ARP/cloned chatter while waking on route, interface, address, or truncated records), strict physical IPv6 address and gateway classification, monotonic `observationSequence` reconciliation checks alongside v2.4 wire compatibility, and `fsync`-flushed `atomicWrite` / `O_NOFOLLOW` `fstat` private reads.
+- Live read-only checks against the local root-owned `/var/run/tailscaled.socket` (without modifying daemon preferences, routes, or installing the privileged helper) verified native `status`, `preferences`, `profiles`, `currentProfile`, `waitingFiles`, `requireRootPeer` (`getpeereid == 0`), and chunked `watch-ipn-bus` streaming (~0.6–2.8 ms per query, <0.1 ms watcher stop).
+- `bash script/test.sh`, `bash install.sh --build-only`, `codesign --verify --strict` on both app and bundled helper, `plutil -lint`, zero-warning Swift 5 compilation, zero-Hangul audit, and `shasum -a 256 -c SHA256SUMS` all passed. Live Exit Node routing, dual-stack handoff, sleep/wake, and privileged helper installation were not re-executed in this run.
+
+---
+
 # Trayscale v2.5.4 validation
 
 ## IPv4 selection and recovery

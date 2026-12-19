@@ -58,10 +58,72 @@ struct MenuTests {
         expect(!allowed(initial, helper: stale) && !allowed(initial, helper: partial)
                && !allowed(initial, prefs: selected, switching: true), "helper evidence must still match the selection")
         for json in [#"{"Err":"timeout"}"#, #"{"IP":"100.64.0.2","Err":"offline","LatencySeconds":0}"#,
-                     #"{"IP":"100.64.0.3","LatencySeconds":0.1}"#, #"{"IP":"100.64.0.2"}"#] {
+                     #"{"IP":"100.64.0.3","LatencySeconds":0.1}"#, #"{"IP":"100.64.0.2"}"#,
+                     #"{"IP":"100.64.0.2","LatencySeconds":0.01,"IsLocalIP":true}"#,
+                     #"{"IP":"100.64.0.2","LatencySeconds":-0.01}"#] {
             let reply = try decoder.decode(PingResult.self, from: Data(json.utf8))
-            expect(!allowed(initial, reply: reply), "no selection without a successful matching ping")
+            expect(!allowed(initial, reply: reply), "no selection without a successful matching non-local ping")
         }
+
+        // Verify fail-fast order: status -> prefs -> ping -> helper -> status -> prefs.
+        // Helper reconciliation must run AFTER ping so a 3s ping cannot expire or stale route readiness.
+        var trace: [String] = []
+        guard let peer = initial.peer?["a"],
+              let choice = ExitChoice(peer: peer, localID: "self", preferences: empty) else {
+            fatalError("Expected initial exit choice fixture")
+        }
+        try choice.prepare(
+            readStatus: { trace.append("status"); return initial },
+            readPreferences: { trace.append("prefs"); return empty },
+            prepareHelper: { trace.append("helper"); return ready },
+            ping: { trace.append("ping"); return pong }
+        )
+        expect(trace == ["status", "prefs", "ping", "helper", "status", "prefs"],
+               "ExitChoice.prepare checks identity and pings before requesting fresh helper confirmation")
+
+        // Fail fast before ping/helper when peer is already offline, and skip helper on native ping timeout.
+        var skippedCalls = [String]()
+        let offlineStatus = try fixture(online: false)
+        do {
+            try choice.prepare(
+                readStatus: { offlineStatus },
+                readPreferences: { skippedCalls.append("prefs"); return empty },
+                prepareHelper: { skippedCalls.append("helper"); return ready },
+                ping: { skippedCalls.append("ping"); return pong }
+            )
+            expect(false, "offline peer must fail fast")
+        } catch {
+            expect(skippedCalls.isEmpty, "offline peer fails fast without pinging or reconciling helper")
+        }
+
+        var helperCalledAfterTimeout = false
+        do {
+            try choice.prepare(
+                readStatus: { initial },
+                readPreferences: { empty },
+                prepareHelper: { helperCalledAfterTimeout = true; return ready },
+                ping: { throw TailscaleClientError.timedOut }
+            )
+            expect(false, "native ping timeout must abort selection")
+        } catch RouteHelperClientError.notPrepared(let message) {
+            expect(!helperCalledAfterTimeout && message.contains("did not respond"),
+                   "native ping timeout reports unresponsive peer without calling helper")
+        }
+
+        // Canonical IPv6 ping reply matching and self-IP rejection.
+        let v6Status = try fixture(ip: "fd7a:115c:a1e0::2")
+        let v6Pong = try decoder.decode(PingResult.self, from: Data(#"{"IP":"fd7a:115c:a1e0:0000::0002","LatencySeconds":0.02}"#.utf8))
+        guard let v6Peer = v6Status.peer?["a"],
+              let v6Choice = ExitChoice(peer: v6Peer, localID: "self", preferences: empty) else {
+            fatalError("Expected IPv6 exit choice fixture")
+        }
+        try v6Choice.prepare(readStatus: { v6Status }, readPreferences: { empty },
+                             prepareHelper: { ready }, ping: { v6Pong })
+        expect(true, "canonical IPv6 ping reply matches compressed peer address")
+
+        let selfCollisionJSON = #"{"BackendState":"Running","Self":{"ID":"self","TailscaleIPs":["100.64.0.2"]},"Peer":{"a":{"ID":"target","Online":true,"TailscaleIPs":["100.64.0.2"],"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0"],"HostName":"exit"}}}"#
+        let selfCollision = try decoder.decode(TailscaleStatus.self, from: Data(selfCollisionJSON.utf8))
+        expect(!choice.matches(selfCollision), "reject peer whose IP collides with Self TailscaleIPs")
     }
 
     static func main() throws {
@@ -112,8 +174,28 @@ struct MenuTests {
         expect(exits?.item(withTitle: "beta")?.isEnabled == true &&
                exits?.item(withTitle: "missing")?.isEnabled == false,
                "exit selection requires a valid peer address")
+        expect(exits?.item(withTitle: "beta")?.toolTip?.contains("IPv4 and IPv6") == true,
+               "dual-stack exit node tooltip advertises IPv4 and IPv6 capability")
         expect(exits?.item(withTitle: "None")?.isEnabled == false && exits?.item(withTitle: "None")?.state == .on,
                "an empty exit selection cannot be cleared again")
+        let noExitStatus = try decoder.decode(TailscaleStatus.self, from: Data(#"{"BackendState":"Running","Self":{"ID":"self","HostName":"local","UserID":1,"TailscaleIPs":["100.64.0.1"]},"Peer":{}}"#.utf8))
+        _ = app.fixtureMenu(status: noExitStatus, preferences: prefs, routing: ready)
+        expect(submenu("Exit Node")?.item(withTitle: "No Exit Nodes available on this tailnet") != nil,
+               "empty exit node list shows clear informational message")
+        let sortedExitStatus = try decoder.decode(TailscaleStatus.self, from: Data(#"""
+        {"BackendState":"Running","Self":{"ID":"self","HostName":"local","UserID":1,"TailscaleIPs":["100.64.0.1"]},
+         "Peer":{
+           "a":{"ID":"n1","HostName":"aaa-off","UserID":1,"Online":false,"TailscaleIPs":["100.64.0.10"],"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0"]},
+           "b":{"ID":"n2","HostName":"mmm-on","UserID":1,"Online":true,"TailscaleIPs":["100.64.0.11"],"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0"]},
+           "c":{"ID":"n3","HostName":"zzz-active","UserID":1,"Online":true,"ExitNode":true,"TailscaleIPs":["100.64.0.12"],"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0"]}
+         }}
+        """#.utf8))
+        _ = app.fixtureMenu(status: sortedExitStatus, preferences: prefs, routing: ready)
+        let exitTitles = (submenu("Exit Node")?.items ?? []).map(\.title).filter { $0.contains("aaa-off") || $0.contains("mmm-on") || $0.contains("zzz-active") }
+        expect(exitTitles == ["zzz-active", "mmm-on", "aaa-off · Offline"],
+               "exit nodes sort active first, then online, then offline")
+        expect(submenu("Exit Node")?.item(withTitle: "mmm-on")?.toolTip?.contains("IPv4 only") == true,
+               "IPv4-only exit node tooltip notes lack of ::/0 advertisement")
         _ = app.fixtureMenu(status: status, preferences: prefs, routing: RouteHelperStatus())
         expect(submenu("Exit Node")?.item(withTitle: "beta")?.isEnabled == false,
                "a disabled helper cannot prepare an exit selection")

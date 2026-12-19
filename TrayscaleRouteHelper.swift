@@ -62,9 +62,9 @@ private struct HelperJournal: Codable, Equatable {
         now < until && (wasManaging || !ownedRoutes.isEmpty || pendingAction != nil)
     }
 
-    mutating func finishRecoveryIfSettled(deselected: Bool, stabilized: Bool, expired: Bool,
+    mutating func finishRecoveryIfSettled(deselectedOrStopped: Bool, stabilized: Bool, expired: Bool,
                                           paths: [PhysicalPath], observed: [ObservedRoute]) {
-        guard wasManaging, ownedRoutes.isEmpty, !enabled || deselected else { return }
+        guard wasManaging, ownedRoutes.isEmpty, !enabled || deselectedOrStopped else { return }
         if expired {
             wasManaging = false
             recoveryUntilWall = nil
@@ -160,29 +160,100 @@ private enum SecureFiles {
         guard chmod(path, 0o755) == 0 else { throw HelperFailure.invalid("Cannot make the helper socket reachable.") }
     }
 
-    static func read<T: Decodable>(_ type: T.Type, at path: String) throws -> T {
-        try trustedParents(of: path)
-        let st = try info(path)
-        guard st.st_uid == 0, st.st_mode & S_IFMT == S_IFREG,
+    static func read<T: Decodable>(_ type: T.Type, at path: String,
+                                   expectedUID: uid_t = 0, verifyParents: Bool = true) throws -> T {
+        if verifyParents { try trustedParents(of: path) }
+        // Open without following symlinks and validate the opened descriptor
+        // via fstat() so no path swap can occur between metadata check and read.
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw HelperFailure.invalid("Required helper file is unavailable.")
+        }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == expectedUID, st.st_mode & S_IFMT == S_IFREG,
               st.st_mode & 0o077 == 0, st.st_nlink == 1, st.st_size <= 256 * 1024 else {
             throw HelperFailure.invalid("Helper configuration/journal must be a private root-owned regular file.")
         }
-        return try JSONDecoder().decode(type, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let maxBytes = 256 * 1024
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+            if count > 0 {
+                guard data.count + count <= maxBytes else {
+                    throw HelperFailure.invalid("Helper configuration/journal exceeds size limit.")
+                }
+                data.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw HelperFailure.invalid("Unable to read helper configuration/journal.")
+            }
+        }
+        return try JSONDecoder().decode(type, from: data)
     }
 
-    static func save(_ journal: HelperJournal) throws {
-        let path = RouteHelperLocation.statePath
-        try trustedParents(of: path)
-        if FileManager.default.fileExists(atPath: path) {
-            let st = try info(path)
-            guard st.st_uid == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else {
+    static func atomicWrite(_ data: Data, to path: String,
+                            expectedUID: uid_t = 0, verifyParents: Bool = true) throws {
+        if verifyParents { try trustedParents(of: path) }
+        var existing = stat()
+        if lstat(path, &existing) == 0 {
+            guard existing.st_uid == expectedUID, existing.st_mode & S_IFMT == S_IFREG, existing.st_nlink == 1 else {
                 throw HelperFailure.invalid("Refusing to replace an unsafe route journal.")
             }
         }
+        let dirPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let tmpPath = dirPath + "/.state.tmp." + UUID().uuidString
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw HelperFailure.invalid("Unable to stage the route journal.")
+        }
+        var renamed = false
+        defer {
+            if !renamed { _ = unlink(tmpPath) }
+        }
+        do {
+            try data.withUnsafeBytes { raw in
+                var written = 0
+                while written < raw.count {
+                    let count = Darwin.write(fd, raw.baseAddress!.advanced(by: written), raw.count - written)
+                    if count > 0 { written += count; continue }
+                    if count < 0 && errno == EINTR { continue }
+                    throw HelperFailure.invalid("Unable to write the route journal.")
+                }
+            }
+            guard fchmod(fd, 0o600) == 0 else {
+                throw HelperFailure.invalid("Unable to protect the route journal.")
+            }
+            // Flush write-ahead journal bytes before renaming so a sudden power
+            // loss or kernel panic after route(8) still preserves recovery intent.
+            guard fsync(fd) == 0 else {
+                throw HelperFailure.invalid("Unable to flush the route journal to disk.")
+            }
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+        guard Darwin.close(fd) == 0 else {
+            throw HelperFailure.invalid("Unable to finalize the route journal.")
+        }
+        guard rename(tmpPath, path) == 0 else {
+            throw HelperFailure.invalid("Unable to replace the route journal atomically.")
+        }
+        renamed = true
+        let dirFD = open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if dirFD >= 0 {
+            _ = fsync(dirFD)
+            Darwin.close(dirFD)
+        }
+    }
+
+    static func save(_ journal: HelperJournal) throws {
         let data = try JSONEncoder().encode(journal)
-        // main() sets umask(077); the containing directory is root-only.
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
-        guard chmod(path, 0o600) == 0 else { throw HelperFailure.invalid("Unable to protect the route journal.") }
+        try atomicWrite(data, to: RouteHelperLocation.statePath)
     }
 
     static func validateDaemonSocket(_ path: String) throws {
@@ -246,8 +317,17 @@ private enum IPAddress {
     }
 
     static func isLinkLocalIPv6(_ normalized: String) -> Bool {
-        guard let first = UInt16(normalized.prefix(while: { $0 != ":" }), radix: 16) else { return false }
-        return (0xfe80...0xfebf).contains(first)
+        guard let bytes = ipv6Bytes(normalized) else { return false }
+        return isLinkLocalIPv6Bytes(bytes)
+    }
+
+    static func ipv6Bytes(_ normalized: String) -> [UInt8]? {
+        guard !normalized.utf8.contains(0), !normalized.contains("%") else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let ok = normalized.withCString { src in
+            bytes.withUnsafeMutableBytes { inet_pton(AF_INET6, src, $0.baseAddress!) == 1 }
+        }
+        return ok ? bytes : nil
     }
 
     static func isLinkLocalIPv6Bytes(_ bytes: [UInt8]) -> Bool {
@@ -275,6 +355,7 @@ private func interfaceAddresses() throws -> [InterfaceAddress] {
     while let item = current {
         defer { current = item.pointee.ifa_next }
         guard let address = item.pointee.ifa_addr else { continue }
+        guard item.pointee.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
         let family: RouteFamily
         switch Int32(address.pointee.sa_family) {
         case AF_INET: family = .ipv4
@@ -301,10 +382,27 @@ private enum PhysicalNetwork {
         return first > 0 && first != 127 && first < 224 && !(first == 169 && octets[1] == "254")
     }
 
+    // Physical IPv6 interface addresses must be global unicast (2000::/3) or
+    // unique local (fc00::/7); reject unspecified, loopback, link-local,
+    // multicast, IPv4-mapped, and deprecated site-local addresses.
+    static func usableIPv6Address(_ address: String) -> Bool {
+        guard let bytes = IPAddress.ipv6Bytes(address) else { return false }
+        let isGlobalUnicast = (bytes[0] & 0xe0) == 0x20
+        let isULA = (bytes[0] & 0xfe) == 0xfc
+        return isGlobalUnicast || isULA
+    }
+
+    // IPv6 routers are typically link-local (fe80::/10) but may also be ULA
+    // or global unicast. Reject unspecified, loopback, multicast, and mapped IPs.
+    static func usableIPv6Gateway(_ address: String) -> Bool {
+        guard let bytes = IPAddress.ipv6Bytes(address) else { return false }
+        return usableIPv6Address(address) || IPAddress.isLinkLocalIPv6Bytes(bytes)
+    }
+
     static func hasUsableAddress(on name: String, family: RouteFamily, interfaces: [InterfaceAddress]) -> Bool {
         interfaces.contains {
             $0.name == name && $0.family == family && $0.up &&
-                (family == .ipv4 ? usableIPv4($0.address) : !IPAddress.isLinkLocalIPv6($0.address))
+                (family == .ipv4 ? usableIPv4($0.address) : usableIPv6Address($0.address))
         }
     }
 
@@ -327,7 +425,7 @@ private enum PhysicalNetwork {
                 router = values["Router"] as? String
             }
             guard let raw = router, let gateway = IPAddress.normalize(raw, family: family),
-                  family == .ipv4 ? usableIPv4(gateway) : gateway != "::" else { continue }
+                  family == .ipv4 ? usableIPv4(gateway) : usableIPv6Gateway(gateway) else { continue }
             result.append(PhysicalPath(family: family, gateway: gateway, interface: name))
         }
         return result
@@ -706,18 +804,15 @@ private enum DarwinRIBReader {
 }
 
 private final class MacRoutingAdapter {
+    enum ApplyResult {
+        case outcome(RouteActionOutcome)
+        case staleSnapshot(String)
+    }
+
     let configuration: HelperConfiguration
     let executor = ProcessExecutor(environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"])
 
     init(configuration: HelperConfiguration) { self.configuration = configuration }
-
-    private func command(_ path: String, _ args: [String], timeout: TimeInterval = 2) throws -> CommandResult {
-        let result = executor.run(executable: path, arguments: args, timeout: timeout)
-        guard result.succeeded, !result.outputTruncated else {
-            throw HelperFailure.invalid("A bounded system query failed; existing routes were not assumed to be valid.")
-        }
-        return result
-    }
 
     static let daemonQueryMaxSeconds: TimeInterval = 2.5
     static let daemonQueryMinSeconds: TimeInterval = 0.2
@@ -736,11 +831,23 @@ private final class MacRoutingAdapter {
         guard let budget = Self.daemonQueryBudget(now: ProcessInfo.processInfo.systemUptime, deadline: deadline) else {
             throw HelperFailure.invalid("The daemon did not respond within the route hold window.")
         }
-        let result = try command("/usr/bin/curl", ["--disable", "--noproxy", "*", "--silent", "--show-error", "--fail",
-            "--http1.1", "--unix-socket", configuration.tailscaleSocket, "--connect-timeout", "1",
-            "--max-time", String(format: "%.2f", budget),
-            "http://local-tailscaled.sock" + path], timeout: budget + 1)
-        do { return try JSONDecoder().decode(type, from: Data(result.stdout.utf8)) }
+        // Native AF_UNIX HTTP/1.1 with post-connect getpeereid(uid == 0) check:
+        // eliminates root curl subprocesses and socket-swap TOCTOU races.
+        let response: UnixHTTPResponse
+        do {
+            response = try UnixHTTPClient.request(
+                socketPath: configuration.tailscaleSocket,
+                method: "GET", path: path, timeout: budget,
+                maxBodyBytes: 4 * 1_024 * 1_024, requireRootPeer: true)
+        } catch TailscaleClientError.untrustedPeer {
+            throw HelperFailure.invalid("tailscaled must authenticate as a root-owned process; refusing route changes.")
+        } catch {
+            throw HelperFailure.invalid("A bounded daemon query failed; existing routes were not assumed to be valid.")
+        }
+        guard response.statusCode == 200 else {
+            throw HelperFailure.invalid("The daemon returned HTTP \(response.statusCode); managed routes will be withdrawn.")
+        }
+        do { return try JSONDecoder().decode(type, from: response.body) }
         catch { throw HelperFailure.invalid("The daemon response is not supported; managed routes will be withdrawn.") }
     }
 
@@ -765,7 +872,7 @@ private final class MacRoutingAdapter {
         try DarwinRIBReader.readCurrent()
     }
 
-    func apply(_ action: RouteAction, observed: [ObservedRoute]) throws -> RouteActionOutcome {
+    func apply(_ action: RouteAction, observed: [ObservedRoute]) throws -> ApplyResult {
         let route = action.route
         guard IPAddress.interfaceName(route.interface),
               (route.mayBeManaged || (!action.managedOwnership && route.isDefault && !route.scoped && route.gateway != nil)),
@@ -776,22 +883,29 @@ private final class MacRoutingAdapter {
             // Darwin route deletion matches destination+mask+scope without an
             // atomic gateway/marker compare-and-swap. Reobserve immediately
             // before invoking route(8) and require unique, marked, usable slot occupancy.
-            guard action.managedOwnership else { return .notFound }
+            guard action.managedOwnership else { return .outcome(.notFound) }
             let fresh = try routes()
             let slotOccupants = fresh.filter { $0.spec.slot == route.slot }
             guard slotOccupants.count == 1,
                   let sole = slotOccupants.first,
                   sole.spec == route, sole.usable, sole.helperMarker else {
-                return .notFound
+                return .outcome(.notFound)
             }
         } else if observed.contains(where: { $0.usable && $0.spec == route }) {
-            return .alreadyPresent
+            return .outcome(.alreadyPresent)
         } else if let gateway = route.gateway {
             // The write-ahead journal can take time. Refuse a stale physical
-            // default if the interface or router changed during that write.
+            // default if the interface or router changed during that write,
+            // without elevating a normal network transition into an error phase.
             let path = PhysicalPath(family: route.family, gateway: gateway, interface: route.interface)
             guard try PhysicalNetwork.paths(interfaces: interfaceAddresses()).contains(path) else {
-                throw HelperFailure.invalid("Physical network changed before route installation. Retrying.")
+                return .staleSnapshot("Physical network changed before route installation; replanning.")
+            }
+        } else {
+            // Ensure the target Tailscale tunnel is still up right before installing a split.
+            let liveInterfaces = try interfaceAddresses()
+            guard liveInterfaces.contains(where: { $0.name == route.interface && $0.up }) else {
+                return .staleSnapshot("Tailscale tunnel interface changed before split installation; replanning.")
             }
         }
 
@@ -813,11 +927,22 @@ private final class MacRoutingAdapter {
         let result = executor.run(executable: "/sbin/route", arguments: args, timeout: 1.5)
         guard result.succeeded else {
             let detail = result.stderr.isEmpty ? result.stdout : result.stderr
+            if action.kind == .add && !result.timedOut && !result.cancelled &&
+               detail.localizedCaseInsensitiveContains("File exists"),
+               let fresh = try? routes() {
+                let slotOccupants = fresh.filter { $0.spec.slot == route.slot }
+                if slotOccupants.count == 1, let sole = slotOccupants.first,
+                   sole.usable, !sole.helperMarker, sole.spec == route {
+                    // Another writer (e.g. DHCP) installed the exact expected
+                    // route while we were preparing to add it; borrow cleanly.
+                    return .outcome(.alreadyPresent)
+                }
+            }
             HelperLog.write("route \(action.kind.rawValue) \(route.family.rawValue) \(route.prefix) on \(route.interface) failed"
                 + " (exit=\(result.exitCode), timeout=\(result.timedOut), cancelled=\(result.cancelled)): \(detail)")
-            return .failed
+            return .outcome(.failed)
         }
-        return action.kind == .add ? .added : .deleted
+        return .outcome(action.kind == .add ? .added : .deleted)
     }
 }
 
@@ -860,7 +985,8 @@ private final class RouteController {
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
     private var savedJournal: HelperJournal?
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.4")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.6.0")
+    private var observationSequence: UInt64 = 0
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
@@ -937,7 +1063,10 @@ private final class RouteController {
         lock.lock()
         guard desiredEnabled && !stopping else { lock.unlock(); return }
         daemonEventGeneration &+= 1
-        let armRecovery = desiredEnabled && event.prefs?.hasExitNode == true
+        // Only arm recovery when the daemon is actually running (or state omitted)
+        // with WantRunning == true and an Exit Node selected.
+        let armRecovery = desiredEnabled && event.prefs?.wantRunning == true
+            && event.prefs?.hasExitNode == true && (event.state == nil || event.state == 6)
         lock.unlock()
         if armRecovery {
             queue.async { [weak self] in
@@ -963,6 +1092,7 @@ private final class RouteController {
     func noteSystemWake() {
         HelperLog.write("System wake observed; scheduling route and watcher reconciliation.")
         lock.lock(); daemonEventGeneration &+= 1; lock.unlock()
+        queue.async { [weak self] in self?.failureBackoff = 1 }
         schedule(after: 0.5)
     }
 
@@ -982,7 +1112,10 @@ private final class RouteController {
         }
         let response = publicStatus
         lock.unlock()
-        if action != .status { schedule() }
+        if action != .status {
+            queue.async { [weak self] in self?.failureBackoff = 1 }
+            schedule()
+        }
         return RouteHelperResponse(ok: true, status: response)
     }
 
@@ -1046,6 +1179,8 @@ private final class RouteController {
         publicStatus.ipv6Conflict = ipv6Conflict
         publicStatus.tailscaleDefaultResolverObserved = tailscaleDefaultResolverObserved
         publicStatus.dnsAdvisory = dnsAdvisory
+        observationSequence &+= 1
+        publicStatus.observationSequence = observationSequence
         publicStatus.updatedAt = Date().timeIntervalSince1970
         selectedExit = daemon?.running == true && daemon?.selected == true
         lock.unlock()
@@ -1110,8 +1245,9 @@ private final class RouteController {
             journal.recoveryUntilWall = nowWall + Self.recoveryWindowSeconds
             stabilizeUntil = nil
             rapidCheckUntil = 0
-        } else if wasActivelyManaging && (!state.0 || daemon?.selected == false) {
-            // Newly observed deselection or disable: arm one bounded recovery + stabilization window.
+        } else if wasActivelyManaging && !activelyManagingNow {
+            // Newly observed deselection, disable, or daemon stop (`tailscale down`):
+            // arm one bounded recovery + stabilization window with rapid checks.
             wasActivelyManaging = false
             stabilizeUntil = nowUptime + Self.stabilizationWindowSeconds
             recoveryUntil = max(recoveryUntil, nowUptime + Self.recoveryWindowSeconds)
@@ -1164,6 +1300,9 @@ private final class RouteController {
                 let unusableSpecs = observed.filter { !$0.usable }.map(\.spec)
                 let allowsIPv6 = daemon.map { $0.status.exitNodeAllowsIPv6(prefs: $0.prefs) } ?? false
 
+                let directV6 = observed.filter(\.directIPv6Default)
+                let directV6Interface = directV6.count == 1 ? directV6[0].spec.interface : nil
+
                 let input = RoutePolicyInput(enabled: state.0 && !cleanupOnly,
                     daemonRunning: daemon?.running == true, exitNodeSelected: daemon?.selected == true,
                     tailscaleInterface: tunnel, physicalPaths: paths,
@@ -1171,7 +1310,7 @@ private final class RouteController {
                     repairPhysicalDefault: shouldRepairBase, exitNodeAllowsIPv6: allowsIPv6,
                     unusableRoutes: unusableSpecs, repairFamilies: allowedRepairFamilies,
                     blockedFamilies: blockedFamilies,
-                    directIPv6DefaultInterface: observed.first(where: { $0.directIPv6Default })?.spec.interface)
+                    directIPv6DefaultInterface: directV6Interface)
                 let plan = RoutePolicy.plan(input: input)
                 journal.ownedRoutes = plan.retainedOwnership
                 if plan.actions.isEmpty {
@@ -1183,7 +1322,8 @@ private final class RouteController {
                         }
                     } else {
                         let stabilized = stabilizeUntil.map { loopNow >= $0 } ?? false
-                        journal.finishRecoveryIfSettled(deselected: daemon?.selected == false,
+                        let deselectedOrStopped = daemon?.selected == false || daemon?.running == false
+                        journal.finishRecoveryIfSettled(deselectedOrStopped: deselectedOrStopped,
                                                         stabilized: stabilized,
                                                         expired: !inRecoveryWindow,
                                                         paths: paths, observed: observed)
@@ -1262,7 +1402,21 @@ private final class RouteController {
                 // after route(8) succeeds but before its journal is updated.
                 journal.pendingAction = action
                 try saveJournal()
-                let outcome = try adapter.apply(action, observed: observed)
+                let applyResult = try adapter.apply(action, observed: observed)
+                let outcome: RouteActionOutcome
+                switch applyResult {
+                case .staleSnapshot(let reason):
+                    // route(8) was not executed because the live network or tunnel
+                    // changed during the journal write. Clear pending intent and
+                    // replan immediately on fresh observations without error backoff.
+                    journal.pendingAction = nil
+                    try saveJournal()
+                    HelperLog.write(reason)
+                    mutations += 1
+                    continue
+                case .outcome(let resolved):
+                    outcome = resolved
+                }
                 if action.kind == .add && !action.managedOwnership && (outcome == .added || outcome == .failed) {
                     let key = "\(action.route.family.rawValue)|\(action.route.interface)|\(action.route.gateway ?? "")"
                     repairCounts[key, default: 0] += 1
@@ -1321,6 +1475,32 @@ private final class NetworkObserver {
     private var routeSource: DispatchSourceRead?
     private let queue = DispatchQueue(label: "local.trayscale.routing.network", qos: .utility)
 
+    // Filter out high-frequency ARP/NDP host-clone and lookup chatter on
+    // PF_ROUTE while always waking on non-host route changes, interface/address
+    // events, or unrecognized/truncated kernel messages (fail-safe).
+    static func shouldWakeForRouteMessage(_ bytes: [UInt8], length: Int) -> Bool {
+        guard length >= 4, bytes.count >= length else { return true }
+        let version = bytes[2]
+        guard version == UInt8(RTM_VERSION) else { return true }
+        let msgType = Int32(bytes[3])
+        switch msgType {
+        case RTM_MISS, RTM_GET, RTM_GET2, RTM_LOCK, RTM_LOSING, RTM_REDIRECT,
+             RTM_OLDADD, RTM_OLDDEL, RTM_RESOLVE:
+            return false
+        case RTM_ADD, RTM_DELETE, RTM_CHANGE:
+            let hdrSize = MemoryLayout<rt_msghdr>.size
+            guard length >= hdrSize else { return true }
+            var hdr = rt_msghdr()
+            _ = withUnsafeMutableBytes(of: &hdr) { dst in
+                bytes.withUnsafeBytes { src in memcpy(dst.baseAddress!, src.baseAddress!, hdrSize) }
+            }
+            let ignoredFlags = RTF_HOST | RTF_WASCLONED | RTF_LLINFO
+            return (hdr.rtm_flags & ignoredFlags) == 0
+        default:
+            return true
+        }
+    }
+
     func start() {
         var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
         dynamicStore = SCDynamicStoreCreate(nil, "local.trayscale.routing.network" as CFString, { _, _, context in
@@ -1339,11 +1519,18 @@ private final class NetworkObserver {
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             source.setEventHandler { [weak self] in
                 var buffer = [UInt8](repeating: 0, count: 8192)
+                var relevant = false
+                var drained = 0
                 for _ in 0..<64 {
                     let amount = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
                     if amount <= 0 { break }
+                    drained += 1
+                    if !relevant && NetworkObserver.shouldWakeForRouteMessage(buffer, length: amount) {
+                        relevant = true
+                    }
                 }
-                self?.changed?()
+                // If the burst hit the 64-message drain cap, wake conservatively.
+                if relevant || drained == 64 { self?.changed?() }
             }
             source.setCancelHandler { Darwin.close(fd) }
             routeSource = source; source.resume()
@@ -1438,10 +1625,14 @@ private final class HelperServer {
         }
         // Keep the socket restricted to the configured UID (0600) inside a
         // root-owned 0755 directory; never widen to 0666.
-        guard bound == 0, chown(RouteHelperLocation.socketPath, uid, 0) == 0,
+        guard bound == 0 else {
+            Darwin.close(fd); throw HelperFailure.invalid("Cannot initialize the protected helper socket.")
+        }
+        guard chown(RouteHelperLocation.socketPath, uid, 0) == 0,
               chmod(RouteHelperLocation.socketPath, 0o600) == 0, listen(fd, 8) == 0,
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
-            Darwin.close(fd); throw HelperFailure.invalid("Cannot initialize the protected helper socket.")
+            Darwin.close(fd); _ = unlink(RouteHelperLocation.socketPath)
+            throw HelperFailure.invalid("Cannot initialize the protected helper socket.")
         }
         let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         readSource.setEventHandler { [weak self] in
@@ -1483,10 +1674,12 @@ private final class HelperServer {
         let began = ProcessInfo.processInfo.systemUptime
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 2048)
-        while data.count <= RouteHelperLocation.maximumMessageBytes && ProcessInfo.processInfo.systemUptime - began < 3 {
+        while ProcessInfo.processInfo.systemUptime - began < 3 {
             let amount = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if amount < 0 && errno == EINTR { continue }
             guard amount > 0 else { return }
             data.append(contentsOf: buffer.prefix(amount))
+            guard data.count <= RouteHelperLocation.maximumMessageBytes else { return }
             if let newline = data.firstIndex(of: 10) {
                 let response: RouteHelperResponse
                 do {
@@ -1500,9 +1693,10 @@ private final class HelperServer {
                 output.withUnsafeBytes { raw in
                     var sent = 0
                     while sent < raw.count {
-                        let amount = Darwin.write(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                        if amount <= 0 { break }
-                        sent += amount
+                        let written = Darwin.write(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent)
+                        if written < 0 && errno == EINTR { continue }
+                        if written <= 0 { break }
+                        sent += written
                     }
                 }
                 return
@@ -1699,6 +1893,51 @@ private func helperSelfTest() throws {
     guard PhysicalNetwork.hasUsableAddress(on: "en0", family: .ipv6, interfaces: addresses) else {
         throw HelperFailure.invalid("Usable physical IPv6 address was ignored.")
     }
+    for badIPv6 in ["::", "::1", "ff02::1", "::ffff:127.0.0.1", "fec0::1", "fe80::1"] {
+        guard !PhysicalNetwork.usableIPv6Address(badIPv6) else {
+            throw HelperFailure.invalid("Invalid physical IPv6 address accepted: \(badIPv6).")
+        }
+    }
+    for badGW in ["::", "::1", "ff02::1", "::ffff:192.0.2.1", "fec0::1"] {
+        guard !PhysicalNetwork.usableIPv6Gateway(badGW) else {
+            throw HelperFailure.invalid("Invalid physical IPv6 gateway accepted: \(badGW).")
+        }
+    }
+    guard PhysicalNetwork.usableIPv6Gateway("fe80::1"),
+          PhysicalNetwork.usableIPv6Gateway("fd00::1"),
+          PhysicalNetwork.usableIPv6Gateway("2606:4700::1") else {
+        throw HelperFailure.invalid("Valid physical IPv6 gateway rejected.")
+    }
+
+    // PF_ROUTE message filter must suppress ARP/host/cloned chatter while waking
+    // on non-host route updates, interface/address events, or truncated records.
+    func routeMsg(type: Int32, flags: Int32) -> [UInt8] {
+        var hdr = rt_msghdr()
+        hdr.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size)
+        hdr.rtm_version = UInt8(RTM_VERSION)
+        hdr.rtm_type = UInt8(type)
+        hdr.rtm_flags = flags
+        var out = [UInt8](repeating: 0, count: MemoryLayout<rt_msghdr>.size)
+        _ = out.withUnsafeMutableBytes { dst in
+            withUnsafeBytes(of: &hdr) { src in memcpy(dst.baseAddress!, src.baseAddress!, src.count) }
+        }
+        return out
+    }
+    let arpAdd = routeMsg(type: RTM_ADD, flags: RTF_UP | RTF_HOST | RTF_WASCLONED | RTF_LLINFO)
+    let defaultAdd = routeMsg(type: RTM_ADD, flags: RTF_UP | RTF_GATEWAY | RTF_STATIC)
+    let defaultDel = routeMsg(type: RTM_DELETE, flags: RTF_UP | RTF_GATEWAY)
+    let missMsg = routeMsg(type: RTM_MISS, flags: 0)
+    let ifInfoMsg = routeMsg(type: RTM_IFINFO, flags: 0)
+    let newAddrMsg = routeMsg(type: RTM_NEWADDR, flags: 0)
+    guard !NetworkObserver.shouldWakeForRouteMessage(arpAdd, length: arpAdd.count),
+          !NetworkObserver.shouldWakeForRouteMessage(missMsg, length: missMsg.count),
+          NetworkObserver.shouldWakeForRouteMessage(defaultAdd, length: defaultAdd.count),
+          NetworkObserver.shouldWakeForRouteMessage(defaultDel, length: defaultDel.count),
+          NetworkObserver.shouldWakeForRouteMessage(ifInfoMsg, length: ifInfoMsg.count),
+          NetworkObserver.shouldWakeForRouteMessage(newAddrMsg, length: newAddrMsg.count),
+          NetworkObserver.shouldWakeForRouteMessage([1, 2], length: 2) else {
+        throw HelperFailure.invalid("PF_ROUTE message filter self-test failed.")
+    }
 
     let prefsID = try JSONDecoder().decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true,"ExitNodeID":"node-a"}"#.utf8))
     let peerFixtures: [(String, Bool)] = [
@@ -1720,30 +1959,30 @@ private func helperSelfTest() throws {
     let path = PhysicalPath(family: .ipv4, gateway: "192.0.2.1", interface: "en0")
     var journal = HelperJournal(enabled: true, wasManaging: true, recoveryUntilWall: Date().timeIntervalSince1970 + 30)
     // Empty physical paths must never falsely settle recovery.
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [], observed: parsed)
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: true, expired: false, paths: [], observed: parsed)
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with empty physical paths.") }
     let v6 = PhysicalPath(family: .ipv6, gateway: "fe80::1", interface: "en0")
     let v6Only = ObservedRoute(spec: v6.defaultRoute(scoped: false), helperMarker: false, usable: true)
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [v6], observed: [v6Only])
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: true, expired: false, paths: [v6], observed: [v6Only])
     guard journal.mayRepairDefault(now: 10, until: 45) else {
         throw HelperFailure.invalid("An IPv6-only snapshot ended recovery before IPv4 DHCP completed.")
     }
     let ambiguous = ObservedRoute(spec: path.defaultRoute(scoped: false), helperMarker: false, usable: true)
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: parsed + [ambiguous])
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: true, expired: false, paths: [path], observed: parsed + [ambiguous])
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with ambiguous IPv4 defaults.") }
     // Unstabilized tick must retain recovery window even when default appears present.
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: false, expired: false, paths: [path], observed: parsed)
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: false, expired: false, paths: [path], observed: parsed)
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended before stabilization window elapsed.") }
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: [])
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: true, expired: false, paths: [path], observed: [])
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with a missing default.") }
-    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: parsed)
+    journal.finishRecoveryIfSettled(deselectedOrStopped: true, stabilized: true, expired: false, paths: [path], observed: parsed)
     guard !journal.wasManaging && journal.recoveryUntilWall == nil,
           !journal.mayRepairDefault(now: 5, until: 45) else {
         throw HelperFailure.invalid("Stabilized observed defaults did not finish recovery.")
     }
     journal.wasManaging = true
     journal.enabled = false
-    journal.finishRecoveryIfSettled(deselected: false, stabilized: false, expired: true, paths: [path], observed: [])
+    journal.finishRecoveryIfSettled(deselectedOrStopped: false, stabilized: false, expired: true, paths: [path], observed: [])
     guard !journal.wasManaging else { throw HelperFailure.invalid("Disabled recovery did not expire.") }
     guard journal.isIdle else { throw HelperFailure.invalid("Settled disabled helper is not idle.") }
     journal.ownedRoutes = [path.defaultRoute(scoped: true)]
@@ -1755,13 +1994,20 @@ private func helperSelfTest() throws {
     guard HelperLog.singleLine("a\r\nb\t\u{1b}\u{2028}x", limit: 7) == "a  b   " else {
         throw HelperFailure.invalid("Log bounds or single-line sanitization failed.")
     }
-    // Verify v2.4 <-> v2.5 backward compatibility of RouteHelperStatus.
+    // Verify v2.4 <-> v2.6 backward compatibility of RouteHelperStatus and sequence tracking.
     let v24JSON = Data(#"{"protocolVersion":1,"enabled":true,"phase":"partial","message":"legacy","ipv4Active":true,"ipv6Active":false,"updatedAt":123}"#.utf8)
     let decodedV24 = try JSONDecoder().decode(RouteHelperStatus.self, from: v24JSON)
     guard !decodedV24.observedSinceReconcile(previousUpdate: 123, now: 124),
           !decodedV24.observedSinceReconcile(previousUpdate: 120, now: 130),
-          decodedV24.observedSinceReconcile(previousUpdate: 120, now: 124) else {
+          decodedV24.observedSinceReconcile(previousUpdate: 120, now: 124),
+          decodedV24.observationSequence == nil else {
         throw HelperFailure.invalid("Stale preflight snapshot was accepted.")
+    }
+    var sequenced = decodedV24
+    sequenced.observationSequence = 7
+    guard sequenced.observedSinceReconcile(previousUpdate: 123, previousSequence: 6, now: 123),
+          !sequenced.observedSinceReconcile(previousUpdate: 120, previousSequence: 7, now: 123) else {
+        throw HelperFailure.invalid("Monotonic observationSequence check failed.")
     }
     guard decodedV24.helperVersion == nil && decodedV24.physicalIPv6Observed == nil && decodedV24.tailscaleDefaultResolverObserved == nil else {
         throw HelperFailure.invalid("v2.4 helper status failed to decode cleanly.")
@@ -1774,6 +2020,25 @@ private func helperSelfTest() throws {
     try SecureFiles.prepareSocketDirectory(temporary.path, owner: geteuid())
     guard try SecureFiles.info(temporary.path).st_mode & 0o777 == 0o755 else {
         throw HelperFailure.invalid("Socket directory is not traversable by the GUI user.")
+    }
+    // Verify fsynced atomic journal write and O_NOFOLLOW/fstat private file read.
+    let journalFile = temporary.appendingPathComponent("state.json").path
+    let sampleJournal = HelperJournal(enabled: true, ownedRoutes: [path.defaultRoute(scoped: true)], wasManaging: true)
+    try SecureFiles.atomicWrite(try JSONEncoder().encode(sampleJournal), to: journalFile, expectedUID: geteuid(), verifyParents: false)
+    guard try SecureFiles.info(journalFile).st_mode & 0o777 == 0o600 else {
+        throw HelperFailure.invalid("Atomic journal write did not enforce mode 0600.")
+    }
+    let reloadedJournal = try SecureFiles.read(HelperJournal.self, at: journalFile, expectedUID: geteuid(), verifyParents: false)
+    guard reloadedJournal == sampleJournal else {
+        throw HelperFailure.invalid("Atomic journal round-trip mismatch.")
+    }
+    let symFile = temporary.appendingPathComponent("link.json").path
+    _ = symlink(journalFile, symFile)
+    var rejectedSymlink = false
+    do { _ = try SecureFiles.read(HelperJournal.self, at: symFile, expectedUID: geteuid(), verifyParents: false) }
+    catch { rejectedSymlink = true }
+    guard rejectedSymlink else {
+        throw HelperFailure.invalid("Symlink was not rejected by O_NOFOLLOW SecureFiles.read.")
     }
     // Verify daemon transient failure grace holds only when owned utun is live and within grace.
     let split = RouteSpec(family: .ipv4, prefix: "0.0.0.0/1", gateway: nil, interface: "utun4", scoped: false)
@@ -1870,6 +2135,7 @@ private struct TrayscaleRouteHelperMain {
             observer.start()
             let client = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: configuration.tailscaleSocket), executor: adapter.executor)
             let watcher = TailscaleBusWatcher(client: client, executor: adapter.executor,
+                requireRootPeer: true,
                 beforeConnection: { try SecureFiles.validateDaemonSocket(configuration.tailscaleSocket) })
             watcher.onEvent = { event in controller.noteDaemonEvent(event) }
             watcher.onError = { _ in controller.noteDaemonStreamError() }
@@ -1881,8 +2147,12 @@ private struct TrayscaleRouteHelperMain {
             refreshWatcher()
             let power = PowerObserver()
             power.onWake = {
-                watcher.stop()
-                refreshWatcher()
+                if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil {
+                    watcher.start()
+                    watcher.reconnect()
+                } else {
+                    watcher.stop()
+                }
                 controller.noteSystemWake()
             }
             power.start()
