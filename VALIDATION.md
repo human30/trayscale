@@ -4,6 +4,17 @@
 
 A Wi-Fi connection with IPv4 only switched to an iPhone USB connection with IPv4 and IPv6. Both public IP probes succeeded on the initial USB connection. With an Exit Node already selected, the stock daemon retained a static, direct IPv6 default on the active tunnel. Version 2.5.2 reported a conflict and failed to prepare the scoped IPv6 path. The new tests reproduce this handoff, check the kernel link index and exercise failure, deselection and reverse handoff paths.
 
+## Installed 2.5.3 routing helper
+
+- During the Wi-Fi to iPhone USB handoff with an exit already selected, the helper preserved the daemon's direct IPv6 default. Kernel queries showed two tunnel splits and one interface-scoped physical default per family. Clearing removed all six marked routes. Reselecting and returning to IPv4 Wi-Fi kept the exit selected and removed the three marked IPv6 routes.
+- Subsequent USB connections reached the phone's IPv6 gateway but timed out on external HTTPS even with managed routing disabled and no exit selected. The phone's Wi-Fi hotspot provided working external IPv4 and IPv6. Both original external addresses returned after managed exit removal.
+- Three Linux exits and one Windows exit changed external IPv4 on the hotspot. IPv6 ping to the Tailscale address of each exit succeeded. External IPv6 HTTPS failed through all four. The same external IPv6 limitation appeared with the stock daemon's tunnel default and zero helper-managed routes on the original Wi-Fi. These results do not establish where external IPv6 failed.
+- In that stock-daemon comparison, ordinary connectivity failed to recover after clearing the selection outside Trayscale with the helper disabled. The Mac was restarted. The live connection, empty exit selection and zero managed routes were verified afterward. Do not repeat this control on a working connection.
+
+## Menu safeguards after the comparison
+
+AppKit fixtures cover disabled and stale helper states, a selection changing during preparation, and attempts to clear when the daemon already has no selection. The updated app requires fresh helper confirmation before issuing a clear. The tests simulate failures without reproducing the live outage.
+
 ## Additional v2.5.2 live checks
 
 - A Mac slept for 35 seconds and woke using a one-time scheduled alarm. Kernel sleep and wake timestamps and the helper's IOKit notification confirmed the transition. The app, daemon and helper processes survived. The event stream and inbox poll reopened, the helper returned to ready, public IPv4 worked, and the original configuration was restored.

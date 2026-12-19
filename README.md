@@ -12,6 +12,8 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 
 ## What's new in 2.5.3
 
+- **Exit Node recovery** — Before clearing a selection, Trayscale checks that the helper has observed the current routes and that the selected peer has stayed the same. If recovery is unavailable, the selection stays in place and the menu explains how to enable the helper.
+- **Verify Egress IP** — Changing the Exit Node or route coverage cancels an in-progress check. When a public address check fails, the result distinguishes that failure from the state of the installed routes.
 - **IPv6 handoff** — When an active Exit Node moves from IPv4 Wi-Fi to a dual-stack connection, the helper can now prepare the physical IPv6 route even if `tailscaled` already has a direct default on its tunnel. The helper leaves that default in place. [Update the routing helper](docs/managed-exit-routing.md#install-and-enable) to use the fix.
 
 ## What's new in 2.5.2
@@ -143,7 +145,7 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 - Use **Connect Tailscale** or **Disconnect Tailscale** to run `tailscale up` or `tailscale down`.
 - **Advertise as Exit Node** lets other devices route traffic through this Mac. Open-source macOS `tailscaled` supports advertising. Enable the toggle, then approve the Mac as an Exit Node in the Tailscale admin console unless your tailnet policy approves it automatically. The menu shows **Pending Approval** while the daemon advertises a default route and reports that the Mac is not yet an Exit Node option. [Tailscale Exit Node guide](https://tailscale.com/docs/features/exit-nodes)
-- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. First install and enable **Managed Exit Routing**, then select a peer. The app requires a prepared helper before changing that selection. **None** clears the selection and requests route recovery. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. First install and enable **Managed Exit Routing**, then select a peer. Choose **None** to clear the selection once the helper reports active IPv4 routes. Direct CLI changes bypass this check and may interrupt internet access. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
 - **Managed Exit Routing** reports observed IPv4 and IPv6 routes separately. It preserves existing LAN and other more-specific routes; native LAN blocking is not provided. Brief interruptions and fallback to the physical connection are possible, and there is no kill switch or DNS-path verification. **Allow Local LAN Access** remains a daemon preference outside managed mode. [Routing behavior and limits](docs/managed-exit-routing.md#behavior-and-limits)
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 
