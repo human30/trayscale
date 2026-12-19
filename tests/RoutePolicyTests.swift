@@ -78,6 +78,7 @@ struct RoutePolicyTests {
     static func main() throws {
         testInitialActivationAndIdempotence()
         testSelectionPreflight()
+        testIPv4RouteCombinations()
         testDualStackAndIPv4Only()
         testIPv4OnlyExitNode()
         testBorrowedRoutes()
@@ -103,6 +104,48 @@ struct RoutePolicyTests {
         testUnusableSlotBlocksBorrowAndOwnership()
         print("\n\(failures == 0 ? "All route policy checks passed." : "\(failures) route policy checks failed.")")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func testIPv4RouteCombinations() {
+        // Exercise all four IPv4 slots both before and after selection.
+        // No ledger entry in this matrix authorizes deleting a route.
+        let expected = [lan.defaultRoute(scoped: false), lan.defaultRoute(scoped: true)] + halves()
+        var failuresByState = [Int]()
+        for mask in 0..<625 {
+            var state = Harness()
+            state.repair = false
+            state.routes = []
+            var value = mask
+            var slots = [Int]()
+            for route in expected {
+                let kind = value % 5
+                slots.append(kind)
+                value /= 5
+                switch kind {
+                case 0: break // absent
+                case 1: state.routes.append(route)
+                case 2: state.unusable.append(route)
+                case 3: state.routes += [route, route]
+                default:
+                    state.routes.append(RouteSpec(family: .ipv4, prefix: route.prefix,
+                        gateway: route.isDefault ? "192.0.2.9" : nil,
+                        interface: route.isDefault ? route.interface : "utun9", scoped: route.scoped))
+                }
+            }
+            let conflict = slots.contains { $0 >= 2 }
+            let active = state.plan()
+            state.selected = false
+            let idle = state.plan()
+            if !idle.actions.isEmpty || idle.readyForSelection != (!conflict && slots[0] == 1)
+                || active.conflictedFamilies.contains(.ipv4) != conflict
+                || active.effectiveFamilies.contains(.ipv4) != slots.allSatisfy({ $0 == 1 })
+                || active.actions.contains(where: { $0.kind != .add || conflict ||
+                    ($0.route.isSplit && (slots[0] != 1 || slots[1] != 1)) }) {
+                failuresByState.append(mask)
+            }
+        }
+        expect(failuresByState.isEmpty,
+               "625 IPv4 route combinations, idle and selected, failed \(failuresByState.count) masks \(failuresByState.prefix(4))")
     }
 
     static func testSelectionPreflight() {

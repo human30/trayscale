@@ -459,7 +459,11 @@ enum TailscaleNetworkHelpers {
             if a == 100 && (b >= 64 && b <= 127) { return false } // CGNAT / Tailscale
             if a == 169 && b == 254 { return false } // link-local
             if a == 172 && (b >= 16 && b <= 31) { return false } // RFC1918
+            // IANA IPv4 Special-Purpose Address Registry. Only the PCP and
+            // TURN anycast addresses in the protocol assignments are global.
+            if a == 192 && b == 0 && bytes[2] == 0 { return bytes[3] == 9 || bytes[3] == 10 }
             if a == 192 && b == 0 && bytes[2] == 2 { return false } // RFC5737 TEST-NET-1
+            if a == 192 && b == 88 && bytes[2] == 99 { return false } // deprecated 6to4 relay
             if a == 192 && b == 168 { return false } // RFC1918
             if a == 198 && (b == 18 || b == 19) { return false } // RFC2544 benchmark
             if a == 198 && b == 51 && bytes[2] == 100 { return false } // RFC5737 TEST-NET-2
@@ -523,6 +527,7 @@ struct PeerInfo: Decodable {
     let tags: [String]?
     let exitNode: Bool?
     let exitNodeOption: Bool?
+    let offersIPv4Default: Bool
     let location: PeerLocation?
     let taildropTarget: Int?
 
@@ -532,6 +537,7 @@ struct PeerInfo: Decodable {
         case userID = "UserID", online = "Online", active = "Active"
         case rxBytes = "RxBytes", txBytes = "TxBytes", lastSeen = "LastSeen", tags = "Tags"
         case exitNode = "ExitNode", exitNodeOption = "ExitNodeOption"
+        case allowedIPs = "AllowedIPs"
         case location = "Location", taildropTarget = "TaildropTarget"
     }
 
@@ -554,6 +560,8 @@ struct PeerInfo: Decodable {
         tags = try values.decodeIfPresent([String].self, forKey: .tags)
         exitNode = try values.decodeIfPresent(Bool.self, forKey: .exitNode)
         exitNodeOption = try values.decodeIfPresent(Bool.self, forKey: .exitNodeOption)
+        offersIPv4Default = exitNodeOption == true
+            && (try? values.decode([String].self, forKey: .allowedIPs))?.contains("0.0.0.0/0") == true
         location = try values.decodeIfPresent(PeerLocation.self, forKey: .location)
         taildropTarget = try values.decodeIfPresent(Int.self, forKey: .taildropTarget)
     }
@@ -652,7 +660,7 @@ struct PeerInfo: Decodable {
     }
 }
 
-struct TransferTarget {
+struct TransferTarget: Equatable {
     let name: String
     let address: String
     let peerID: String?
@@ -819,6 +827,13 @@ struct EgressCheckResult {
     let ipv6: String?
     let ipv4Error: String?
     let ipv6Error: String?
+
+    static func publicAddress(_ body: String, ipv6: Bool) -> String? {
+        let value = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.contains(":") == ipv6, TailscaleNetworkHelpers.isValidIP(value),
+              TailscaleNetworkHelpers.isPublicIP(value) else { return nil }
+        return value
+    }
 }
 
 typealias Preferences = DaemonPreferences
@@ -889,8 +904,8 @@ final class TailscaleClient: Sendable {
         return try decode(TailscaleStatus.self, from: Data(result.stdout.utf8), label: "status")
     }
 
-    func preferences() throws -> DaemonPreferences {
-        let data = try request(path: "/localapi/v0/prefs", timeout: 8, cancellation: nil)
+    func preferences(cancellation: CancellationToken? = nil) throws -> DaemonPreferences {
+        let data = try request(path: "/localapi/v0/prefs", timeout: 8, cancellation: cancellation)
         return try decode(DaemonPreferences.self, from: data, label: "preferences")
     }
 
@@ -904,13 +919,13 @@ final class TailscaleClient: Sendable {
         return try decode(Optional<[WaitingFile]>.self, from: data, label: "inbox") ?? []
     }
 
-    func ping(ip: String, cancellation: CancellationToken? = nil) throws -> PingResult {
+    func ping(ip: String, timeout: TimeInterval = 8, cancellation: CancellationToken? = nil) throws -> PingResult {
         guard TailscaleNetworkHelpers.isValidIP(ip) else {
             throw TailscaleClientError.invalidResponse("Invalid Tailscale peer IP address for ping.")
         }
         let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ip
         let data = try request(path: "/localapi/v0/ping?ip=\(encoded)&type=disco",
-                               method: "POST", timeout: 8, cancellation: cancellation)
+                               method: "POST", timeout: timeout, cancellation: cancellation)
         return try decode(PingResult.self, from: data, label: "ping")
     }
 
@@ -932,10 +947,11 @@ final class TailscaleClient: Sendable {
             ], timeout: 8, cancellation: cancellation)
             if result.cancelled { return (nil, "Cancelled") }
             guard result.succeeded else { return (nil, result.failureMessage) }
-            let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !result.outputTruncated, TailscaleNetworkHelpers.isValidIP(trimmed),
-                  trimmed.contains(":") == (flag == "-6") else { return (nil, "Invalid IP response") }
-            return (trimmed, nil)
+            guard !result.outputTruncated,
+                  let ip = EgressCheckResult.publicAddress(result.stdout, ipv6: flag == "-6") else {
+                return (nil, "No valid public IP in response")
+            }
+            return (ip, nil)
         }
         let (v4, v4Err) = probe(flag: "-4", url: "https://api.ipify.org")
         let (v6, v6Err) = probe(flag: "-6", url: "https://api64.ipify.org")

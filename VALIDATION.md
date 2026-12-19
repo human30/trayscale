@@ -1,3 +1,15 @@
+# Trayscale v2.5.4 validation
+
+## IPv4 selection and recovery
+
+- The automated route suite checks 625 combinations of a normal default, a scoped default and the two IPv4 half routes, each before and after selection. Each slot can be empty, correct, unusable, duplicated or occupied by a different route. The previous policy failed 65 combinations. The new checks also cover DHCP, IPv6 returning before IPv4, stale menu actions, address reassignment and malformed public IP responses. Address fixtures follow the [IANA IPv4 registry](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml).
+- An isolated ARM64 Linux VM with no host network adapter ran a private Headscale control plane, three Tailscale 1.106.6 daemons in separate network namespaces, a DNS server and two HTTP destinations. A kernel tunnel client switched between two userspace exits and direct access 150 times. Each step checked both IPv4 halves, DNS, route state and the SHA-256 of a 4 MiB file. Five client link interruptions, three exit outages with failover and three client daemon restarts also recovered. These destinations were inside the lab.
+- The AppKit selection and clear actions ran against the guest through a serial bridge with a simulated helper response. During an outage the target still appeared online. The failed ping prevented the setting change, and traffic continued through the previous exit. After reconnection the menu switched exits and cleared the selection successfully.
+- A separate adapter passed Linux routing snapshots to the production Swift route policy and journal logic. It mapped an interface-specific routing table to the scoped default and applied each action inside the guest. After removing the normal IPv4 default on deselection, all 12 trials restored direct access. Six trials withheld the physical path for the first cleanup pass to simulate delayed configuration. This exercises policy decisions on live traffic. Darwin route mutation and the exact upstream macOS failure remain outside this simulation.
+- On the Mac, ten read-only kernel and SystemConfiguration snapshots passed preflight. The new peer checks passed against four online IPv4 exits with a simulated ready helper. The native egress probe returned a global IPv4 address. The Mac stayed on its existing Wi-Fi with no Exit Node selected and managed routing disabled. No new physical IPv6 handoff was attempted.
+
+---
+
 # Trayscale v2.5.3 validation
 
 ## Physical handoff
