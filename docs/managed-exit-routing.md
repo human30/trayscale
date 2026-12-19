@@ -54,6 +54,10 @@ Run this command from your regular user's shell so `id -u` identifies that user.
 
 The helper is an independent LaunchDaemon and continues after the menu app quits. Its enabled state persists. After updating the app, rerun `install_route_helper.sh` to update the service. **Routing Details…** shows the installed helper version and flags a mismatch with the app. Older helpers may show **Not reported**. Existing valid config is preserved when the UID and socket match.
 
+### When an Exit Node does not respond
+
+The online indicator can outlast a lost connection. On selection the app checks the current device identities and IPv4 default advertisement, then sends a Tailscale discovery ping with a three-second timeout. It checks the device list again, reads current preferences and requires a fresh helper result before saving the selection. If any check fails, the existing selection stays in place. Try again once the peer responds. A successful ping only establishes peer reachability. Use **Verify Egress IP** to check the external address.
+
 ## How routing is arranged
 
 The menu app sends only bounded `status`, `enable`, `disable`, and `reconcile` requests. The root helper checks the connecting UID and independently reads daemon status/preferences, network interfaces, SystemConfiguration, and the kernel routing table. Requests cannot supply commands, executable paths, gateways, or route prefixes. The helper never executes the Homebrew CLI as root.
@@ -79,6 +83,8 @@ Reconciliation responds to Tailscale IPN events, SystemConfiguration changes, IO
 One root-owned `state.json` journal records enabled state, routes added by the helper, an in-flight action, and a bounded recovery deadline. Managed routes carry the `RTF_PROTO2` marker. Cleanup requires the journal, marker, unique slot occupancy, and exact live route tuple to agree; the helper reobserves the RIB immediately before invoking `route delete`. Because XNU `route delete` matches destination, mask, and scope without an atomic gateway/marker compare-and-swap, a narrow residual TOCTOU window remains between pre-delete observation and deletion. A matching route that already existed is borrowed without being claimed; an externally replaced route or one that lost its marker is no longer treated as owned.
 
 After a crash or uncertain command result, recovery compares the pending action with the next valid routing-table snapshot. An unavailable snapshot is not treated as an empty table. On Exit Node clearing, disable, network change, or shutdown, cleanup targets only proven-owned routes. During recovery the helper restores a missing unscoped physical default from **fresh SystemConfiguration state** before deleting owned `/1` routes and scoped defaults. It leaves a foreign default in place. Once cleanup settles after a clear or disable, the journal releases its recovery flag when all current defaults are present or the recovery window expires.
+
+The helper ignores self-assigned link-local addresses while waiting for IPv4 configuration. Duplicate entries in a required route slot block activation even when their printed routes match. Before adding a physical default the helper reads the current interface and gateway again. If only IPv6 has returned, the existing recovery deadline stays in force while the helper waits for IPv4.
 
 ## Behavior and limits
 

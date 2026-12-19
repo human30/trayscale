@@ -219,6 +219,19 @@ struct CoreTests {
         expect(TailscaleNetworkHelpers.extractHost(from: "132.145.88.53:41641") == "132.145.88.53"
                && TailscaleNetworkHelpers.extractHost(from: "[2001:db8::1]:41641") == "2001:db8::1",
                "endpoint host extraction handles IPv4 and bracketed IPv6")
+        for ip in ["0.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255", "127.0.0.1",
+                   "169.254.10.1", "172.16.0.0", "172.31.255.255", "192.0.0.2", "192.0.0.8",
+                   "192.0.0.11", "192.0.0.170", "192.0.0.171", "192.88.99.2", "192.168.0.1",
+                   "198.19.255.255", "224.0.0.1", "255.255.255.255", "1.1.1.1\n8.8.8.8",
+                   "1.2.3.4:80", "2606:4700:4700::1111", "::ffff:1.1.1.1"] {
+            expect(EgressCheckResult.publicAddress(ip, ipv6: false) == nil,
+                   "IPv4 probe rejects invalid or non-public response \(ip.debugDescription)")
+        }
+        for ip in ["1.1.1.1", "100.63.255.255", "100.128.0.1", "172.15.255.255", "172.32.0.1",
+                   "192.0.0.9", "192.0.0.10", "192.0.1.1", "198.20.0.1", "223.255.255.1"] {
+            expect(EgressCheckResult.publicAddress(" \(ip)\r\n", ipv6: false) == ip,
+                   "IPv4 probe accepts a single public address \(ip)")
+        }
         expect(TailscaleNetworkHelpers.isPublicIP("132.145.88.53") && !TailscaleNetworkHelpers.isPublicIP("192.168.0.4")
                && !TailscaleNetworkHelpers.isPublicIP("100.100.20.0") && !TailscaleNetworkHelpers.isPublicIP("10.0.0.1")
                && !TailscaleNetworkHelpers.isPublicIP("192.0.2.1") && !TailscaleNetworkHelpers.isPublicIP("198.18.0.1")

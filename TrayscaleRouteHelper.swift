@@ -70,10 +70,20 @@ private struct HelperJournal: Codable, Equatable {
             recoveryUntilWall = nil
             return
         }
-        guard stabilized, !paths.isEmpty else { return }
-        if paths.allSatisfy({ path in observed.contains { $0.usable && $0.spec == path.defaultRoute(scoped: false) } }) {
+        if stabilized && Self.defaultsRestored(paths: paths, observed: observed) {
             wasManaging = false
             recoveryUntilWall = nil
+        }
+    }
+
+    // IPv4 is required for every managed session. IPv6 can come back first
+    // during DHCP renewal and must not end the bounded recovery window.
+    static func defaultsRestored(paths: [PhysicalPath], observed: [ObservedRoute]) -> Bool {
+        guard paths.contains(where: { $0.family == .ipv4 }) else { return false }
+        return paths.allSatisfy { path in
+            let expected = path.defaultRoute(scoped: false)
+            let occupants = observed.filter { $0.spec.slot == expected.slot }
+            return occupants.count == 1 && occupants[0].usable && occupants[0].spec == expected
         }
     }
 }
@@ -209,6 +219,7 @@ private final class HelperInstanceLock {
 
 private enum IPAddress {
     static func normalize(_ raw: String, family: RouteFamily) -> String? {
+        guard !raw.utf8.contains(0), family == .ipv6 || !raw.contains("%") else { return nil }
         let bare = raw.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw
         var storage = [UInt8](repeating: 0, count: 16)
         let af = family == .ipv4 ? AF_INET : AF_INET6
@@ -282,10 +293,18 @@ private func interfaceAddresses() throws -> [InterfaceAddress] {
 }
 
 private enum PhysicalNetwork {
+    // Interface addresses and routers are already normalized by inet_pton.
+    // Private, shared and translated IPv4 addresses can all carry traffic.
+    private static func usableIPv4(_ address: String) -> Bool {
+        let octets = address.split(separator: ".")
+        guard octets.count == 4, let first = UInt8(octets[0]) else { return false }
+        return first > 0 && first != 127 && first < 224 && !(first == 169 && octets[1] == "254")
+    }
+
     static func hasUsableAddress(on name: String, family: RouteFamily, interfaces: [InterfaceAddress]) -> Bool {
         interfaces.contains {
             $0.name == name && $0.family == family && $0.up &&
-                (family == .ipv4 || !IPAddress.isLinkLocalIPv6($0.address))
+                (family == .ipv4 ? usableIPv4($0.address) : !IPAddress.isLinkLocalIPv6($0.address))
         }
     }
 
@@ -303,11 +322,12 @@ private enum PhysicalNetwork {
             var router = global["Router"] as? String
             if router == nil, let service = global["PrimaryService"] as? String,
                service.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }),
-               let values = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(service)/\(entity)" as CFString) as? [String: Any] {
+               let values = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(service)/\(entity)" as CFString) as? [String: Any],
+               values["InterfaceName"] as? String == name {
                 router = values["Router"] as? String
             }
             guard let raw = router, let gateway = IPAddress.normalize(raw, family: family),
-                  gateway != "0.0.0.0", gateway != "::" else { continue }
+                  family == .ipv4 ? usableIPv4(gateway) : gateway != "::" else { continue }
             result.append(PhysicalPath(family: family, gateway: gateway, interface: name))
         }
         return result
@@ -766,6 +786,13 @@ private final class MacRoutingAdapter {
             }
         } else if observed.contains(where: { $0.usable && $0.spec == route }) {
             return .alreadyPresent
+        } else if let gateway = route.gateway {
+            // The write-ahead journal can take time. Refuse a stale physical
+            // default if the interface or router changed during that write.
+            let path = PhysicalPath(family: route.family, gateway: gateway, interface: route.interface)
+            guard try PhysicalNetwork.paths(interfaces: interfaceAddresses()).contains(path) else {
+                throw HelperFailure.invalid("Physical network changed before route installation. Retrying.")
+            }
         }
 
         var args = ["-n", action.kind == .add ? "add" : "delete",
@@ -833,7 +860,7 @@ private final class RouteController {
     private let adapter: MacRoutingAdapter
     private var journal: HelperJournal
     private var savedJournal: HelperJournal?
-    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.3")
+    private var publicStatus = RouteHelperStatus(helperVersion: "2.5.4")
     private var desiredEnabled: Bool
     private var selectedExit = false
     private var stopping = false
@@ -1149,9 +1176,7 @@ private final class RouteController {
                 journal.ownedRoutes = plan.retainedOwnership
                 if plan.actions.isEmpty {
                     if cleanupOnly {
-                        let defaultsPresent = !paths.isEmpty && paths.allSatisfy { path in
-                            observed.contains { $0.usable && $0.spec == path.defaultRoute(scoped: false) }
-                        }
+                        let defaultsPresent = HelperJournal.defaultsRestored(paths: paths, observed: observed)
                         if journal.ownedRoutes.isEmpty && (!inRecoveryWindow || defaultsPresent) {
                             journal.wasManaging = false
                             journal.recoveryUntilWall = nil
@@ -1649,6 +1674,18 @@ private func helperSelfTest() throws {
     // Live read-only sysctl(NET_RT_DUMP2) smoke check on this Mac.
     _ = try DarwinRIBReader.readCurrent()
 
+    for address in ["0.0.0.0", "0.1.2.3", "127.0.0.1", "169.254.10.1", "224.0.0.1", "255.255.255.255",
+                    "192.168.1.5", "172.31.0.7", "100.64.2.3", "10.0.0.9", "192.0.0.2"] {
+        let usable = ["192.168.1.5", "172.31.0.7", "100.64.2.3", "10.0.0.9", "192.0.0.2"].contains(address)
+        let candidate = InterfaceAddress(name: "en0", family: .ipv4, address: address, up: true)
+        guard PhysicalNetwork.hasUsableAddress(on: "en0", family: .ipv4, interfaces: [candidate]) == usable else {
+            throw HelperFailure.invalid("Incorrect IPv4 physical address classification for \(address).")
+        }
+    }
+    guard IPAddress.normalize("192.168.1.1%en0", family: .ipv4) == nil,
+          IPAddress.normalize("192.168.1.1\u{0}ignored", family: .ipv4) == nil else {
+        throw HelperFailure.invalid("Invalid IPv4 router accepted.")
+    }
     var addresses = [
         InterfaceAddress(name: "en0", family: .ipv6, address: "fe80::1", up: true),
         InterfaceAddress(name: "en0", family: .ipv6, address: "febf::1", up: true),
@@ -1685,6 +1722,15 @@ private func helperSelfTest() throws {
     // Empty physical paths must never falsely settle recovery.
     journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [], observed: parsed)
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with empty physical paths.") }
+    let v6 = PhysicalPath(family: .ipv6, gateway: "fe80::1", interface: "en0")
+    let v6Only = ObservedRoute(spec: v6.defaultRoute(scoped: false), helperMarker: false, usable: true)
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [v6], observed: [v6Only])
+    guard journal.mayRepairDefault(now: 10, until: 45) else {
+        throw HelperFailure.invalid("An IPv6-only snapshot ended recovery before IPv4 DHCP completed.")
+    }
+    let ambiguous = ObservedRoute(spec: path.defaultRoute(scoped: false), helperMarker: false, usable: true)
+    journal.finishRecoveryIfSettled(deselected: true, stabilized: true, expired: false, paths: [path], observed: parsed + [ambiguous])
+    guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended with ambiguous IPv4 defaults.") }
     // Unstabilized tick must retain recovery window even when default appears present.
     journal.finishRecoveryIfSettled(deselected: true, stabilized: false, expired: false, paths: [path], observed: parsed)
     guard journal.wasManaging else { throw HelperFailure.invalid("Recovery ended before stabilization window elapsed.") }

@@ -175,7 +175,7 @@ private struct ReceiveOutcome {
 }
 
 private enum RoutingControlMode: Equatable {
-    case ordinary, selectExitNode, clearExitNode, disableAfterClear
+    case ordinary, selectExitNode(ExitChoice), clearExitNode, disableAfterClear
 }
 
 // Identify the saved selection, including auto-exit mode. The display name
@@ -190,6 +190,54 @@ struct ExitSelection: Equatable {
         id = preferences.exitNodeID
         ip = preferences.exitNodeIP
         automatic = preferences.autoExitNode
+    }
+}
+
+// Capture the identity shown by the menu. Reusing a Tailscale IP after a
+// profile change must never redirect the user's traffic to another device.
+struct ExitChoice: Equatable {
+    let target: TransferTarget
+    let localID: String
+    let previous: ExitSelection?
+
+    init?(peer: PeerInfo, localID: String?, preferences: DaemonPreferences?) {
+        guard let localID, !localID.isEmpty, let preferences, preferences.wantRunning == true,
+              !preferences.advertisesExitNode, peer.online == true, peer.offersIPv4Default,
+              let target = peer.transferTarget, target.peerID?.isEmpty == false else { return nil }
+        self.target = target
+        self.localID = localID
+        self.previous = ExitSelection(preferences)
+    }
+
+    func matches(_ status: TailscaleStatus) -> Bool {
+        guard status.backendState == "Running", status.selfNode?.id == localID, let peers = status.peer else { return false }
+        let owners = peers.values.filter { $0.ips?.contains(target.address) == true }
+        guard owners.count == 1, let peer = owners.first else { return false }
+        return target.matches(peer) && peer.online == true && peer.offersIPv4Default
+    }
+
+    func prepare(readStatus: () throws -> TailscaleStatus, readPreferences: () throws -> DaemonPreferences,
+                 prepareHelper: () throws -> RouteHelperStatus, ping: () throws -> PingResult) throws {
+        let changed = RouteHelperClientError.notPrepared("The Exit Node or connection changed. Reopen the menu and try again.")
+        let helper = try prepareHelper()
+        guard matches(try readStatus()) else { throw changed }
+        // Online can stay true after the remote interface goes down.
+        let noReply = RouteHelperClientError.notPrepared("The Exit Node did not respond. Check its connection and try again.")
+        let reply: PingResult
+        do { reply = try ping() }
+        catch TailscaleClientError.commandFailed(let result) where result.isTransientTimeout { throw noReply }
+        guard reply.ip == target.address, reply.err?.isEmpty != false,
+              let latency = reply.latencySeconds, latency >= 0 else {
+            throw noReply
+        }
+        guard matches(try readStatus()) else { throw changed }
+        let live = try readPreferences()
+        guard live.wantRunning == true, !live.advertisesExitNode, ExitSelection(live) == previous else { throw changed }
+        let ready = previous == nil ? helper.phase == "ready"
+            : helper.ipv4Active && (helper.phase == "active" || helper.phase == "partial")
+        guard helper.enabled, ready, (-1...5).contains(Date().timeIntervalSince1970 - helper.updatedAt) else {
+            throw RouteHelperClientError.notPrepared("The IPv4 route check is no longer current. Check Managed Exit Routing and try again.")
+        }
     }
 }
 
@@ -1154,15 +1202,19 @@ private extension AppDelegate {
             if !exitNodes.isEmpty { exitMenu.addItem(.separator()) }
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
+                let choice = ExitChoice(peer: peer, localID: status?.selfNode?.id, preferences: preferences)
                 let entry = item(title, #selector(selectExitNode(_:)),
-                                 enabled: prefsReady && !advertising && helperReady && controlToken == nil && !routingCommandInFlight
-                                    && peer.primaryAddress != nil && (peer.online == true || peer.exitNode == true))
-                entry.representedObject = peer.transferTarget
+                                 enabled: choice != nil && helperReady && controlToken == nil && !routingCommandInFlight)
+                entry.representedObject = choice
                 entry.state = peer.exitNode == true ? .on : .off
                 if !prefsReady {
                     entry.toolTip = "Waiting for current daemon preferences."
                 } else if advertising {
                     entry.toolTip = "Stop advertising this Mac as an Exit Node before selecting another Exit Node."
+                } else if !peer.offersIPv4Default {
+                    entry.toolTip = "This device has no confirmed IPv4 default route."
+                } else if choice == nil {
+                    entry.toolTip = "Waiting for an online device with a confirmed identity and address."
                 } else if !helperReady {
                     entry.toolTip = "Open Managed Exit Routing and wait for the helper to be ready."
                 } else {
@@ -1453,7 +1505,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.3")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.4")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -1652,9 +1704,10 @@ private extension AppDelegate {
             refreshStatus()
             return
         }
-        guard let target = sender.representedObject as? TransferTarget, !target.address.isEmpty,
-              peers.contains(where: { target.matches($0) && $0.exitNodeOption == true }) else {
+        guard let choice = sender.representedObject as? ExitChoice, let status,
+              choice.previous == ExitSelection(preferences), choice.matches(status) else {
             notify("Exit Node Not Changed", "The device list changed. Select the Exit Node again.")
+            refreshStatus()
             return
         }
         guard !preferences.advertisesExitNode else {
@@ -1662,10 +1715,10 @@ private extension AppDelegate {
             return
         }
         // Deliberately omit --exit-node-allow-lan-access: preserve the current preference.
-        runControl(["set", "--exit-node=\(target.address)"],
+        runControl(["set", "--exit-node=\(choice.target.address)"],
                    successTitle: "Exit Node Selection Saved",
-                   successMessage: "Selected \(target.name). Check Managed Exit Routing for the observed IPv4 and IPv6 route state.",
-                   routing: .selectExitNode)
+                   successMessage: "Selected \(choice.target.name). Check Managed Exit Routing for the observed IPv4 and IPv6 route state.",
+                   routing: .selectExitNode(choice))
     }
 
     @objc func toggleLANAccess() {
@@ -1701,13 +1754,12 @@ private extension AppDelegate {
         controlToken = token
         routingGeneration += 1
         let currentClient = client!
-        let shouldReconcile = managedRoutingEnabled || routing == .selectExitNode || routing == .disableAfterClear
-            || (routing == .clearExitNode && routingStatus != nil)
+        let shouldReconcile = managedRoutingEnabled || routing != .ordinary
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Result { () -> ControlOutcome in
                 if routing == .clearExitNode || routing == .disableAfterClear {
                     let plan = try ExitClearPlan.prepare(expected: expectedExit,
-                                                         readPreferences: { try currentClient.preferences() },
+                                                         readPreferences: { try currentClient.preferences(cancellation: token) },
                                                          prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: token) })
                     if token.isCancelled { throw TailscaleClientError.cancelled }
                     switch plan {
@@ -1717,13 +1769,13 @@ private extension AppDelegate {
                     case .needsRecovery: return .needsRecovery
                     case .clear: break
                     }
-                } else if routing == .selectExitNode {
-                    // Revalidate live daemon preferences right before submitting selection.
-                    let livePrefs = try currentClient.preferences()
-                    if livePrefs.advertisesExitNode {
-                        throw RouteHelperClientError.notPrepared("Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
-                    }
-                    _ = try ManagedRoutingOperations.prepareSelection(cancellation: token)
+                } else if case .selectExitNode(let choice) = routing {
+                    try choice.prepare(
+                        readStatus: { try currentClient.status(cancellation: token) },
+                        readPreferences: { try currentClient.preferences(cancellation: token) },
+                        prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: token) },
+                        ping: { try currentClient.ping(ip: choice.target.address, timeout: 3, cancellation: token) })
+                    if token.isCancelled { throw TailscaleClientError.cancelled }
                 }
                 // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
                 let result = currentClient.runCLI(args, timeout: 30, cancellation: token)

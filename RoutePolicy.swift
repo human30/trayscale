@@ -203,10 +203,16 @@ struct RoutePlan {
 
 enum RoutePolicy {
     static func plan(input: RoutePolicyInput) -> RoutePlan {
-        let existing = unique(input.existingRoutes)
-        let unusable = unique(input.unusableRoutes)
+        // Keep the multiplicity of kernel observations until ambiguity has
+        // been checked. Even identical tuples can have different owners.
+        let existing = input.existingRoutes
+        let unusable = input.unusableRoutes
         let usableObserved = Set(existing)
-        let unusableSlots = Set(unusable.map(\.slot))
+        var unusableSlots = Set(unusable.map(\.slot))
+        var seenSlots = Set<RouteSlot>()
+        for route in existing where !seenSlots.insert(route.slot).inserted {
+            unusableSlots.insert(route.slot)
+        }
 
         // A missing, unusable, or externally replaced route is no longer ours.
         // Restrict the ledger to the two managed route classes even when reading a journal.
@@ -354,7 +360,7 @@ enum RoutePolicy {
                     )
                 } else if unusableSlots.contains(target.slot) {
                     conflictMessages.append(
-                        "An unusable or blocked route occupies \(target.family.rawValue) \(target.prefix)"
+                        "An ambiguous or unusable route occupies \(target.family.rawValue) \(target.prefix)"
                             + (target.scoped ? " scoped to \(target.interface)." : ".")
                             + " It will not be replaced."
                     )

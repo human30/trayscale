@@ -10,14 +10,68 @@ struct MenuTests {
         if !value { failures += 1 }
     }
 
+    static func testExitChoice() throws {
+        let decoder = JSONDecoder()
+        func fixture(id: String = "target", local: String = "self", ip: String = "100.64.0.2",
+                     state: String = "Running", online: Bool = true, offers: Bool = true,
+                     routes: [String] = ["0.0.0.0/0"], duplicate: Bool = false) throws -> TailscaleStatus {
+            let target: [String: Any] = ["ID": id, "Online": online, "TailscaleIPs": [ip],
+                                         "ExitNodeOption": offers, "AllowedIPs": routes, "HostName": "exit"]
+            var peers = ["a": target]
+            if duplicate { peers["b"] = ["ID": "different", "TailscaleIPs": [ip]] }
+            let data = try JSONSerialization.data(withJSONObject: ["BackendState": state, "Self": ["ID": local], "Peer": peers])
+            return try decoder.decode(TailscaleStatus.self, from: data)
+        }
+        let initial = try fixture()
+        let empty = try decoder.decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true}"#.utf8))
+        let selected = try decoder.decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true,"ExitNodeID":"old"}"#.utf8))
+        let advertising = try decoder.decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true,"AdvertiseRoutes":["0.0.0.0/0"]}"#.utf8))
+        let ready = RouteHelperStatus(enabled: true, phase: "ready")
+        let partial = RouteHelperStatus(enabled: true, phase: "partial", ipv4Active: true)
+        let pong = try decoder.decode(PingResult.self, from: Data(#"{"IP":"100.64.0.2","LatencySeconds":0.04}"#.utf8))
+        func allowed(_ before: TailscaleStatus, after: TailscaleStatus? = nil, prefs: DaemonPreferences? = nil,
+                     switching: Bool = false, helper: RouteHelperStatus? = nil, reply: PingResult? = nil) -> Bool {
+            guard let peer = initial.peer?["a"],
+                  let choice = ExitChoice(peer: peer, localID: "self", preferences: switching ? selected : empty) else { return false }
+            var status = before
+            do {
+                try choice.prepare(readStatus: { status }, readPreferences: { prefs ?? empty },
+                                   prepareHelper: { helper ?? ready }, ping: { status = after ?? before; return reply ?? pong })
+                return true
+            } catch { return false }
+        }
+        expect(allowed(initial), "a responsive IPv4 exit can be selected")
+        expect(allowed(initial, prefs: selected, switching: true, helper: partial),
+               "a managed IPv4 connection can switch exits")
+        let changes = try [("offline", fixture(online: false)), ("missing ID", fixture(id: "")),
+                           ("new owner", fixture(id: "new")), ("account", fixture(local: "other")),
+                           ("IP", fixture(ip: "100.64.0.3")), ("stopped", fixture(state: "Stopped")),
+                           ("withdrawn", fixture(offers: false)), ("IPv6 only", fixture(routes: ["::/0"])),
+                           ("duplicate IP", fixture(duplicate: true))]
+        for (label, stale) in changes {
+            expect(!allowed(stale) && !allowed(initial, after: stale),
+                   "reject \(label) before and after the Exit Node ping")
+        }
+        expect(!allowed(initial, prefs: advertising) && !allowed(initial, prefs: selected)
+               && !allowed(initial, switching: true, helper: partial), "late preference changes preserve the current selection")
+        let stale = RouteHelperStatus(enabled: true, phase: "ready", updatedAt: Date().timeIntervalSince1970 - 10)
+        expect(!allowed(initial, helper: stale) && !allowed(initial, helper: partial)
+               && !allowed(initial, prefs: selected, switching: true), "helper evidence must still match the selection")
+        for json in [#"{"Err":"timeout"}"#, #"{"IP":"100.64.0.2","Err":"offline","LatencySeconds":0}"#,
+                     #"{"IP":"100.64.0.3","LatencySeconds":0.1}"#, #"{"IP":"100.64.0.2"}"#] {
+            let reply = try decoder.decode(PingResult.self, from: Data(json.utf8))
+            expect(!allowed(initial, reply: reply), "no selection without a successful matching ping")
+        }
+    }
+
     static func main() throws {
         _ = NSApplication.shared
         let decoder = JSONDecoder()
         let status = try decoder.decode(TailscaleStatus.self, from: Data(#"""
-        {"BackendState":"Running","Self":{"HostName":"local","UserID":1,"TailscaleIPs":["100.64.0.1"]},
+        {"BackendState":"Running","Self":{"ID":"self","HostName":"local","UserID":1,"TailscaleIPs":["100.64.0.1"]},
          "Peer":{
            "a":{"HostName":"alpha","UserID":1,"Online":false,"TailscaleIPs":["100.64.0.2"]},
-           "b":{"HostName":"beta","UserID":1,"Online":true,"TailscaleIPs":["fd7a:115c:a1e0::2"],"ExitNodeOption":true},
+           "b":{"ID":"node-b","HostName":"beta","UserID":1,"Online":true,"TailscaleIPs":["fd7a:115c:a1e0::2"],"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0","::/0"]},
            "c":{"HostName":"other","UserID":2,"Online":true,"TailscaleIPs":["100.64.0.3"]},
            "d":{"HostName":"missing","UserID":1,"Online":true,"ExitNodeOption":true}
          }}
@@ -105,6 +159,7 @@ struct MenuTests {
         var expired = dual
         expired.updatedAt -= 10
         expect(try plan(selected, expired) == .needsRecovery, "recheck freshness after the final preferences query")
+        try testExitChoice()
         let failure = EgressCheckResult(ipv4: "192.0.2.10", ipv6: nil, ipv4Error: nil, ipv6Error: "timed out")
         expect(failure.routingAdvice(dual)?.contains("public IPv6 check failed") == true,
                "separate a failed IPv6 probe from successful route installation")

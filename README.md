@@ -1,4 +1,4 @@
-# Trayscale 2.5.3
+# Trayscale 2.5.4
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,12 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 2.5.4
+
+- **Exit Node selection** — Trayscale checks that the selected device responds, still owns the address and offers an IPv4 default route. If the account or selection changes during the check, the app leaves the current setting alone.
+- **IPv4 recovery** — The routing helper waits for a usable IPv4 path during DHCP renewal and checks the gateway again before installing a default. Duplicate routes block selection. [Update the installed helper](docs/managed-exit-routing.md#install-and-enable) to get these changes.
+- **Public IP checks** — Verify Egress IP rejects private, shared and invalid addresses returned by a probe.
 
 ## What's new in 2.5.3
 
