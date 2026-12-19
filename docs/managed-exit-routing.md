@@ -91,7 +91,11 @@ After a crash or uncertain command result, recovery compares the pending action 
 
 ## Disable or uninstall
 
-To stop managed routing, use **Disable Managed Exit Routing**. If an Exit Node is selected, the app requests that it be cleared before asking the helper to disable; check the resulting route status.
+To stop managed routing, use **Disable Managed Exit Routing**. If there is no saved Exit Node, the app asks the helper to disable without sending a redundant clear command to the daemon.
+
+Both **None** and **Disable Managed Exit Routing** check the current selection before clearing it. Trayscale requests a fresh observation from the helper, waits for active IPv4 routes, and reads the saved selection again. A change of peer, an unavailable helper, a conflict affecting IPv4 or an expired observation stops the clear. For an Exit Node chosen outside the app, enable **Managed Exit Routing**, wait for the IPv4 routes to be installed and choose **None** again. If the helper reports a conflict, check **Routing Details** before proceeding.
+
+The checks only cover changes made through Trayscale. Clearing an Exit Node directly in the CLI can remove the ordinary default route while the helper is disabled. A direct CLI change can also race the final preferences check. Avoid changing the same selection from two clients at once.
 
 Before uninstalling, choose **Exit Node → None**, wait for route recovery, then run (using your app bundle path, e.g. `$(brew --prefix)/opt/trayscale/Trayscale.app` or `$HOME/Applications/Trayscale.app`):
 

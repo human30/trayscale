@@ -178,6 +178,63 @@ private enum RoutingControlMode: Equatable {
     case ordinary, selectExitNode, clearExitNode, disableAfterClear
 }
 
+// Identify the saved selection, including auto-exit mode. The display name
+// and the active peer can both change while a menu is open.
+struct ExitSelection: Equatable {
+    let id: String?
+    let ip: String?
+    let automatic: String?
+
+    init?(_ preferences: DaemonPreferences?) {
+        guard let preferences, preferences.hasExitNode else { return nil }
+        id = preferences.exitNodeID
+        ip = preferences.exitNodeIP
+        automatic = preferences.autoExitNode
+    }
+}
+
+enum ExitClearPlan: Equatable {
+    case alreadyClear, selectionChanged, needsRecovery, clear
+
+    // A disabled helper skips route recovery. A clear issued directly to
+    // headless tailscaled can leave macOS without its default route (#21395).
+    static func prepare(expected: ExitSelection?,
+                        readPreferences: () throws -> DaemonPreferences,
+                        prepareHelper: () throws -> RouteHelperStatus) throws -> Self {
+        guard let live = ExitSelection(try readPreferences()) else { return .alreadyClear }
+        guard live == expected else { return .selectionChanged }
+        let helper = try? prepareHelper()
+        // Preparing a helper can take several seconds. A CLI, profile switch
+        // or a second client may have changed the selection in the meantime.
+        guard let current = ExitSelection(try readPreferences()) else { return .alreadyClear }
+        guard current == live else { return .selectionChanged }
+        guard let helper, helper.enabled, helper.ipv4Active,
+              (-1...5).contains(Date().timeIntervalSince1970 - helper.updatedAt),
+              helper.phase == "active" || helper.phase == "partial" else { return .needsRecovery }
+        return .clear
+    }
+}
+
+private enum ControlOutcome {
+    case alreadyClear
+    case needsRecovery
+    case completed(CommandResult, RouteHelperResponse?, String?)
+}
+
+extension EgressCheckResult {
+    func routingAdvice(_ helper: RouteHelperStatus?) -> String? {
+        guard let helper, helper.enabled else { return nil }
+        if helper.ipv4Active && ipv4 == nil && helper.ipv6Active && ipv6 == nil {
+            return "Both routes are installed. Neither public IP check succeeded. Check the Exit Node’s internet connection."
+        } else if helper.ipv6Active && ipv6 == nil {
+            return "IPv6 routes are installed. The public IPv6 check failed. Check IPv6 connectivity on the Exit Node."
+        } else if helper.ipv4Active && ipv4 == nil {
+            return "IPv4 routes are installed. The public IPv4 check failed. Check IPv4 connectivity on the Exit Node."
+        }
+        return nil
+    }
+}
+
 private enum ManagedRoutingOperations {
     // The helper owns opt-in state. A successful IPC reply alone is only an
     // acknowledgement; require a fresh prepared snapshot before changing peers.
@@ -339,6 +396,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var watcher: TailscaleBusWatcher?
     private var status: TailscaleStatus? {
         didSet {
+            if egressToken != nil {
+                let oldExit = peers.first { $0.exitNode == true }?.transferTarget
+                let newExit = status?.peer?.values.first { $0.exitNode == true }
+                if let oldExit, let newExit {
+                    if !oldExit.matches(newExit) { cancelEgressCheck() }
+                } else if oldExit != nil || newExit != nil {
+                    cancelEgressCheck()
+                }
+            }
             // Build the menu's device lists once per snapshot, not on each
             // hover, helper poll or submenu construction.
             peers = (status?.peer ?? [:]).values.sorted {
@@ -354,14 +420,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var peers: [PeerInfo] = []
     private var ownPeers: [PeerInfo] = []
     private var otherPeers: [PeerInfo] = []
-    private var preferences: DaemonPreferences?
+    private var preferences: DaemonPreferences? {
+        didSet {
+            if egressToken != nil, ExitSelection(oldValue) != ExitSelection(preferences) { cancelEgressCheck() }
+        }
+    }
     private var profiles: [TailscaleProfile] = []
     private var currentProfileID: String?
     private var profileRefresh = StatusRefreshQueue()
     private var lastProfileRefresh: TimeInterval?
     private var pingCache: [String: (summary: String, date: Date)] = [:]
     private var pingInFlight: Set<String> = []
-    private var egressCheckInFlight = false
+    private var egressToken: CancellationToken?
+    private var canCheckEgress: Bool {
+        egressToken == nil && controlToken == nil && !routingCommandInFlight && !sleeping && !terminating
+    }
     private var daemonReachable = false
     private var running = false
     private var hovering = false
@@ -369,7 +442,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastIcon: MenuBarIconState?
     private var refreshTimer: Timer?
     private var routingTimer: Timer?
-    private var routingStatus: RouteHelperStatus?
+    private var routingStatus: RouteHelperStatus? {
+        didSet {
+            if egressToken != nil, oldValue?.physicalInterface != routingStatus?.physicalInterface ||
+                oldValue?.tunnelInterface != routingStatus?.tunnelInterface ||
+                oldValue?.ipv4Active != routingStatus?.ipv4Active || oldValue?.ipv6Active != routingStatus?.ipv6Active {
+                cancelEgressCheck()
+            }
+        }
+    }
     private var routingError: String?
     private var routingPollInFlight = false
     private var routingCommandInFlight = false
@@ -556,6 +637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func willSleep() {
         sleeping = true
+        cancelEgressCheck()
         statusRefresh.invalidate()
         profileRefresh.invalidate()
         lastProfileRefresh = nil
@@ -667,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func resetProfileState() {
+        cancelEgressCheck()
         profileRefresh.invalidate()
         lastProfileRefresh = nil
         profiles = []
@@ -864,8 +947,8 @@ private extension AppDelegate {
         guard routingStatus != nil else { showRoutingHelperSetup(); return }
         if managedRoutingEnabled {
             if daemonReachable {
-                // Clear even when the cached daemon preferences report no exit
-                // node. The helper independently confirms before disabling.
+                // Recheck the live preferences before sending any clear.
+                // The helper independently confirms before disabling.
                 runControl(["set", "--exit-node="],
                            successTitle: "Managed Routing Disable Requested",
                            successMessage: "The Exit Node was cleared and helper disable was requested. Check its status for route cleanup.",
@@ -882,6 +965,7 @@ private extension AppDelegate {
 
     func performRoutingCommand(_ action: RouteHelperAction) {
         guard !terminating, !routingCommandInFlight, controlToken == nil else { return }
+        cancelEgressCheck()
         routingCommandInFlight = true
         routingGeneration += 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1057,23 +1141,33 @@ private extension AppDelegate {
             let advertising = preferences?.advertisesExitNode == true
             let prefsReady = preferences != nil
             let hasSelectedExit = preferences?.hasExitNode ?? (active != nil)
-            let none = item("None", #selector(selectExitNode(_:)), enabled: controlToken == nil && !routingCommandInFlight)
-            none.representedObject = TransferTarget(name: "None", address: "", peerID: nil)
+            let helperReady = routingSnapshotIsFresh && routingStatus?.enabled == true
+                && ["ready", "active", "partial"].contains(routingStatus?.phase ?? "")
+            let none = item("None", #selector(selectExitNode(_:)),
+                            enabled: prefsReady && hasSelectedExit && controlToken == nil && !routingCommandInFlight)
+            none.representedObject = ExitSelection(preferences)
             none.state = hasSelectedExit ? .off : .on
+            if hasSelectedExit {
+                none.toolTip = "Trayscale checks that the helper can recover the default route before clearing this selection."
+            }
             exitMenu.addItem(none)
             if !exitNodes.isEmpty { exitMenu.addItem(.separator()) }
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
                 let entry = item(title, #selector(selectExitNode(_:)),
-                                 enabled: prefsReady && !advertising && controlToken == nil && !routingCommandInFlight
+                                 enabled: prefsReady && !advertising && helperReady && controlToken == nil && !routingCommandInFlight
                                     && peer.primaryAddress != nil && (peer.online == true || peer.exitNode == true))
                 entry.representedObject = peer.transferTarget
                 entry.state = peer.exitNode == true ? .on : .off
-                entry.toolTip = !prefsReady
-                    ? "Waiting for current daemon preferences before selecting an Exit Node."
-                    : (advertising
-                        ? "Stop advertising this Mac as an Exit Node before selecting another Exit Node."
-                        : "Requires an enabled, prepared routing helper. Selection and route installation are reported separately.")
+                if !prefsReady {
+                    entry.toolTip = "Waiting for current daemon preferences."
+                } else if advertising {
+                    entry.toolTip = "Stop advertising this Mac as an Exit Node before selecting another Exit Node."
+                } else if !helperReady {
+                    entry.toolTip = "Open Managed Exit Routing and wait for the helper to be ready."
+                } else {
+                    entry.toolTip = "Check Managed Exit Routing for the observed routes after selection."
+                }
                 exitMenu.addItem(entry)
             }
             exitMenu.addItem(.separator())
@@ -1095,8 +1189,7 @@ private extension AppDelegate {
             }
             exitMenu.addItem(advertise)
             exitMenu.addItem(.separator())
-            exitMenu.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
-                                  #selector(verifyEgressIP), enabled: !egressCheckInFlight))
+            exitMenu.addItem(egressMenuItem())
             let exitName = active.map { cleanLabel($0.displayName) } ??
                 (preferences?.hasExitNode == true ? "Selected" : (prefsReady ? "None" : "Unknown"))
             var exitRootTitle = "Exit Node · \(exitName)"
@@ -1202,8 +1295,7 @@ private extension AppDelegate {
             sub.addItem(copyMenuItem(label: "Public IP (STUN)", value: pub))
         }
         sub.addItem(.separator())
-        sub.addItem(item(egressCheckInFlight ? "Checking Egress IP…" : "Verify Egress IP…",
-                         #selector(verifyEgressIP), enabled: !egressCheckInFlight))
+        sub.addItem(egressMenuItem())
         let copyAction: Selector? = selfNode.primaryAddress != nil ? #selector(copyMenuValue(_:)) : nil
         let copyPayload = selfNode.primaryAddress.map { CopyPayload(label: "Tailscale IP", value: $0) }
         appendRoot("This Device · \(cleanLabel(selfNode.displayName))", submenu: sub, to: menu, symbol: "desktopcomputer",
@@ -1450,15 +1542,26 @@ private extension AppDelegate {
         }
     }
 
+    func egressMenuItem() -> NSMenuItem {
+        item(egressToken == nil ? "Verify Egress IP…" : "Checking Egress IP…",
+             #selector(verifyEgressIP), enabled: canCheckEgress)
+    }
+
+    func cancelEgressCheck() {
+        egressToken?.cancel()
+        egressToken = nil
+    }
+
     @objc func verifyEgressIP() {
-        guard !egressCheckInFlight, !terminating else { return }
-        egressCheckInFlight = true
+        guard canCheckEgress else { return }
+        let token = CancellationToken()
+        egressToken = token
         let currentClient = client!
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let check = currentClient.checkEgressIP()
+            let check = currentClient.checkEgressIP(cancellation: token)
             DispatchQueue.main.async {
-                guard let self, !self.terminating else { return }
-                self.egressCheckInFlight = false
+                guard let self, !self.terminating, self.egressToken === token else { return }
+                self.egressToken = nil
                 var lines: [String] = []
                 lines.append("External IPv4: \(check.ipv4 ?? "Unavailable (\(check.ipv4Error ?? "unknown"))")")
                 lines.append("External IPv6: \(check.ipv6 ?? "Unavailable (\(check.ipv6Error ?? "unknown"))")")
@@ -1470,6 +1573,8 @@ private extension AppDelegate {
                     lines.append(self.preferences == nil ? "Selected Exit Node: Unknown" : "Selected Exit Node: None")
                 }
                 lines.append("Managed Routing: \(self.routingSummary)")
+                if self.routingSnapshotIsFresh, self.preferences?.hasExitNode == true,
+                   let advice = check.routingAdvice(self.routingStatus) { lines.append(advice) }
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = "Observed Egress IP"
@@ -1530,26 +1635,37 @@ private extension AppDelegate {
     }
 
     @objc func selectExitNode(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? TransferTarget else { return }
-        if !target.address.isEmpty {
-            guard peers.contains(where: { target.matches($0) && $0.exitNodeOption == true }) else {
-                notify("Exit Node Not Changed", "The device list changed. Select the Exit Node again.")
+        if let previous = sender.representedObject as? ExitSelection {
+            guard previous == ExitSelection(preferences) else {
+                notify("Exit Node Not Changed", "The selection changed. Reopen the menu and try again.")
+                refreshStatus()
                 return
             }
-            guard let preferences else {
-                notify("Exit Node Not Changed", "Daemon preferences are unavailable; refresh status before selecting an Exit Node.")
-                return
-            }
-            if preferences.advertisesExitNode {
-                notify("Exit Node Not Changed", "Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
-                return
-            }
+            runControl(["set", "--exit-node="],
+                       successTitle: "Exit Node Clear Requested",
+                       successMessage: "The daemon accepted the request to clear its Exit Node. Check Managed Exit Routing for route recovery.",
+                       routing: .clearExitNode)
+            return
+        }
+        guard let preferences else {
+            notify("Exit Node Not Changed", "Daemon preferences are unavailable. Refresh status and try again.")
+            refreshStatus()
+            return
+        }
+        guard let target = sender.representedObject as? TransferTarget, !target.address.isEmpty,
+              peers.contains(where: { target.matches($0) && $0.exitNodeOption == true }) else {
+            notify("Exit Node Not Changed", "The device list changed. Select the Exit Node again.")
+            return
+        }
+        guard !preferences.advertisesExitNode else {
+            notify("Exit Node Not Changed", "Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
+            return
         }
         // Deliberately omit --exit-node-allow-lan-access: preserve the current preference.
         runControl(["set", "--exit-node=\(target.address)"],
-                   successTitle: target.address.isEmpty ? "Exit Node Clear Requested" : "Exit Node Selection Saved",
-                   successMessage: target.address.isEmpty ? "The daemon accepted the request to clear its Exit Node. Check Managed Exit Routing for route recovery." : "Selected \(target.name). Check Managed Exit Routing for the observed IPv4 and IPv6 route state.",
-                   routing: target.address.isEmpty ? .clearExitNode : .selectExitNode)
+                   successTitle: "Exit Node Selection Saved",
+                   successMessage: "Selected \(target.name). Check Managed Exit Routing for the observed IPv4 and IPv6 route state.",
+                   routing: .selectExitNode)
     }
 
     @objc func toggleLANAccess() {
@@ -1559,9 +1675,28 @@ private extension AppDelegate {
                    successMessage: previous ? "Disabled local LAN access." : "Enabled local LAN access.")
     }
 
+    func explainExitRecovery() {
+        guard !sleeping, !terminating else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Exit Node left in place"
+        let needsSetup = routingStatus == nil || routingError != nil
+        let canEnable = !needsSetup && routingStatus?.enabled == false
+        alert.informativeText = "Clearing the Exit Node now could disconnect this Mac. Check Managed Exit Routing and choose None again once the helper has installed the IPv4 routes."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: needsSetup ? "Routing Helper Setup…" : (canEnable ? "Enable Managed Routing" : "Routing Details…"))
+        guard alert.runModal() == .alertSecondButtonReturn, !sleeping, !terminating else { return }
+        if needsSetup { showRoutingHelperSetup() }
+        else if canEnable { performRoutingCommand(.enable) }
+        else { showRoutingDetails() }
+    }
+
     func runControl(_ args: [String], successTitle: String, successMessage: String,
                     routing: RoutingControlMode = .ordinary) {
-        guard controlToken == nil, !routingCommandInFlight, !terminating else { return }
+        guard controlToken == nil, !routingCommandInFlight, !terminating, !sleeping else { return }
+        let expectedExit = ExitSelection(preferences)
+        cancelEgressCheck()
         let token = CancellationToken()
         controlToken = token
         routingGeneration += 1
@@ -1569,8 +1704,20 @@ private extension AppDelegate {
         let shouldReconcile = managedRoutingEnabled || routing == .selectExitNode || routing == .disableAfterClear
             || (routing == .clearExitNode && routingStatus != nil)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = Result { () -> (CommandResult, RouteHelperResponse?, String?) in
-                if routing == .selectExitNode {
+            let outcome = Result { () -> ControlOutcome in
+                if routing == .clearExitNode || routing == .disableAfterClear {
+                    let plan = try ExitClearPlan.prepare(expected: expectedExit,
+                                                         readPreferences: { try currentClient.preferences() },
+                                                         prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: token) })
+                    if token.isCancelled { throw TailscaleClientError.cancelled }
+                    switch plan {
+                    case .alreadyClear: return .alreadyClear
+                    case .selectionChanged:
+                        throw RouteHelperClientError.notPrepared("The Exit Node changed. Refresh status and try again.")
+                    case .needsRecovery: return .needsRecovery
+                    case .clear: break
+                    }
+                } else if routing == .selectExitNode {
                     // Revalidate live daemon preferences right before submitting selection.
                     let livePrefs = try currentClient.preferences()
                     if livePrefs.advertisesExitNode {
@@ -1594,7 +1741,7 @@ private extension AppDelegate {
                         }
                     } catch { helperError = error.localizedDescription }
                 }
-                return (result, helperResponse, helperError)
+                return .completed(result, helperResponse, helperError)
             }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
@@ -1603,9 +1750,18 @@ private extension AppDelegate {
                 case .failure(let error):
                     self.notify("Exit Node Not Changed", error.localizedDescription)
                     self.refreshRoutingHelper(force: true)
+                    self.refreshStatus()
                     if self.routingStatus == nil { self.showRoutingHelperSetup() }
                     return
-                case .success(let (result, helperResponse, helperError)):
+                case .success(.alreadyClear):
+                    if routing == .disableAfterClear { self.performRoutingCommand(.disable) }
+                    else { self.refreshRoutingHelper(force: true) }
+                    self.refreshStatus()
+                case .success(.needsRecovery):
+                    self.refreshStatus()
+                    self.refreshRoutingHelper(force: true)
+                    self.explainExitRecovery()
+                case .success(.completed(let result, let helperResponse, let helperError)):
                     if args.first == "switch" { self.resetProfileState() }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
                     else if let error = helperError { self.routingError = error }
@@ -2062,6 +2218,12 @@ extension AppDelegate {
         mainMenu.autoenablesItems = false
         menuNeedsUpdate(mainMenu)
         return mainMenu
+    }
+
+    func fixtureEgressCheck() -> CancellationToken {
+        let token = CancellationToken()
+        egressToken = token
+        return token
     }
 }
 #else
