@@ -146,6 +146,84 @@ struct CoreTests {
         }
         expect(batched == [6, 3], "bytewise interim response and CRLF events are consumed in order")
 
+        // Chunked NDJSON bus stream: bytewise delivery, chunk extensions, split JSON across chunks, and trailers.
+        var chunkedEvents = [Int]()
+        let chunkedToken = CancellationToken()
+        let chunkedStream = BusStreamDecoder(cancellation: chunkedToken) { if let s = $0.state { chunkedEvents.append(s) } }
+        let chunkedWire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + "c;ext=1\r\n{\"State\":6}\n\r\n"
+            + "6\r\n{\"Stat\r\n"
+            + "6\r\ne\":3}\n\r\n"
+            + "0\r\nX-End: 1\r\n\r\n"
+        for byte in chunkedWire.utf8 { chunkedStream.consume(Data([byte])) }
+        expect(chunkedEvents == [6, 3] && !chunkedToken.isCancelled && chunkedStream.outcome().error == nil,
+               "bytewise chunked HTTP/1.1 NDJSON stream with extensions and trailers decodes cleanly")
+
+        let badChunkToken = CancellationToken()
+        let badChunkStream = BusStreamDecoder(cancellation: badChunkToken) { _ in failures += 1 }
+        badChunkStream.consume(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n".utf8))
+        expect(badChunkToken.isCancelled && badChunkStream.outcome().error != nil,
+               "malformed chunk size cancels stream with error")
+
+        let smuggleToken = CancellationToken()
+        let smuggleStream = BusStreamDecoder(cancellation: smuggleToken) { _ in failures += 1 }
+        smuggleStream.consume(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".utf8))
+        expect(smuggleToken.isCancelled && smuggleStream.outcome().error != nil,
+               "ambiguous Transfer-Encoding + Content-Length framing is rejected")
+
+        let dupTEToken = CancellationToken()
+        let dupTEStream = BusStreamDecoder(cancellation: dupTEToken) { _ in failures += 1 }
+        dupTEStream.consume(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+        expect(dupTEToken.isCancelled && dupTEStream.outcome().error != nil,
+               "duplicate Transfer-Encoding header is rejected")
+
+        // Deterministic randomized HTTP/1.1 chunked + NDJSON fragmentation fuzz test (200 trials).
+        var rngState: UInt64 = 0x1234_5678_9abc_def0
+        func nextRand(_ bound: Int) -> Int {
+            rngState &+= 0x9e3779b97f4a7c15
+            var z = rngState
+            z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+            z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+            return Int((z ^ (z >> 31)) % UInt64(bound))
+        }
+        var fuzzFailures = 0
+        for trial in 0..<200 {
+            let count = 1 + nextRand(6)
+            var expectedStates: [Int] = []
+            var body = Data()
+            for i in 0..<count {
+                let s = (trial + i) % 8
+                expectedStates.append(s)
+                body.append(Data("{\"State\":\(s)}\n".utf8))
+            }
+            var wire = Data()
+            if nextRand(3) == 0 { wire.append(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
+            wire.append(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+            var idx = 0
+            while idx < body.count {
+                let piece = min(body.count - idx, 1 + nextRand(19))
+                let ext = nextRand(4) == 0 ? ";ext=\(idx)" : ""
+                wire.append(Data("\(String(piece, radix: 16))\(ext)\r\n".utf8))
+                wire.append(body[idx..<(idx + piece)])
+                wire.append(Data("\r\n".utf8))
+                idx += piece
+            }
+            wire.append(Data("0\r\n\r\n".utf8))
+            var decoded: [Int] = []
+            let tok = CancellationToken()
+            let dec = BusStreamDecoder(cancellation: tok) { if let s = $0.state { decoded.append(s) } }
+            var off = 0
+            while off < wire.count {
+                let step = min(wire.count - off, 1 + nextRand(23))
+                dec.consume(Data(wire[off..<(off + step)]))
+                off += step
+            }
+            if decoded != expectedStates || tok.isCancelled || dec.outcome().error != nil {
+                fuzzFailures += 1
+            }
+        }
+        expect(fuzzFailures == 0, "200 randomized chunked HTTP/1.1 fragmentation trials decoded identically")
+
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         let executor = ProcessExecutor()
         let noisy = executor.run(executable: executable, arguments: ["--fixture-large-stderr"], timeout: 8)
@@ -238,8 +316,25 @@ struct CoreTests {
                && !TailscaleNetworkHelpers.isPublicIP("198.51.100.1") && !TailscaleNetworkHelpers.isPublicIP("203.0.113.1")
                && TailscaleNetworkHelpers.isPublicIP("2606:4700:4700::1111")
                && !TailscaleNetworkHelpers.isPublicIP("fd7a:115c:a1e0::1")
-               && !TailscaleNetworkHelpers.isPublicIP("2001:db8::1"),
-               "public IP classification excludes RFC1918, CGNAT, ULA, benchmark, and documentation ranges")
+               && !TailscaleNetworkHelpers.isPublicIP("2001:db8::1")
+               && !TailscaleNetworkHelpers.isPublicIP("3fff::1")
+               && !TailscaleNetworkHelpers.isPublicIP("3fff:0fff::1")
+               && TailscaleNetworkHelpers.isPublicIP("3fff:1000::1")
+               && !TailscaleNetworkHelpers.isPublicIP("2001:2::1")
+               && !TailscaleNetworkHelpers.isPublicIP("2001:10::1")
+               && !TailscaleNetworkHelpers.isPublicIP("2001:20::1"),
+               "public IP classification excludes RFC1918, CGNAT, ULA, benchmark, ORCHID, and RFC3849/RFC9637 documentation ranges")
+        expect(TailscaleNetworkHelpers.canonicalIP("fd7a:115c:a1e0:0000::0001") == "fd7a:115c:a1e0::1"
+               && EgressCheckResult.publicAddress(" 2606:4700:4700:0000::1111\r\n", ipv6: true) == "2606:4700:4700::1111",
+               "IPv6 canonicalization normalizes expanded notation")
+        let badDNSPeer = try JSONDecoder().decode(PeerInfo.self, from: Data(#"{"DNSName":"bad..name.ts.net.","TailscaleIPs":["100.64.0.9"],"Online":true}"#.utf8))
+        expect(badDNSPeer.sshTarget == "100.64.0.9", "malformed MagicDNS falls back to validated IP for SSH")
+        let dupRecipientJSON = #"{"BackendState":"Running","Self":{"UserID":1},"Peer":{"a":{"ID":"n1","HostName":"a","UserID":1,"TailscaleIPs":["fd7a:115c:a1e0::1"]},"b":{"ID":"n2","HostName":"b","UserID":1,"TailscaleIPs":["fd7a:115c:a1e0:0::1"]}}}"#
+        let dupStatus = try JSONDecoder().decode(TailscaleStatus.self, from: Data(dupRecipientJSON.utf8))
+        expect(!dupStatus.containsRecipient(TransferTarget(name: "a", address: "fd7a:115c:a1e0::1", peerID: "n1")),
+               "Taildrop rejects ambiguous duplicate canonical peer IPs")
+        let localPing = try JSONDecoder().decode(PingResult.self, from: Data(#"{"IP":"100.64.0.1","LatencySeconds":0.001,"IsLocalIP":true}"#.utf8))
+        expect(localPing.isLocalIP == true, "PingResult decodes IsLocalIP flag")
         expect(TailscaleNetworkHelpers.isValidProfileID("7f7b") && !TailscaleNetworkHelpers.isValidProfileID("7f7b;id"),
                "profile ID validator rejects unsafe characters")
         expect(!TailscaleNetworkHelpers.isValidProfileID("--list"), "profile IDs cannot be CLI flags")
@@ -291,7 +386,182 @@ struct CoreTests {
         expect(observedAttempts >= 1 && observedAttempts <= 2,
                "repeated stop() calls while stopped do not defeat TailscaleBusWatcher retry backoff (attempts=\(observedAttempts))")
 
+        try testNativeUnixHTTPTransport()
+
         print("\n\(failures == 0 ? "All core checks passed." : "\(failures) checks failed.")")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func testNativeUnixHTTPTransport() throws {
+        let sockPath = "/tmp/trayscale-http-test-\(getpid())-\(UInt32.random(in: 1000...9999)).sock"
+        _ = unlink(sockPath)
+        defer { _ = unlink(sockPath) }
+
+        #if canImport(Darwin)
+        let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #else
+        let serverFD = Glibc.socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        #endif
+        guard serverFD >= 0 else {
+            expect(false, "create local test Unix socket")
+            return
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        #if canImport(Darwin)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        #endif
+        let bytes = Array(sockPath.utf8CString)
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            bytes.withUnsafeBufferPointer { src in dst.baseAddress!.copyMemory(from: src.baseAddress!, byteCount: src.count) }
+        }
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                #if canImport(Darwin)
+                Darwin.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #else
+                Glibc.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #endif
+            }
+        }
+        guard bound == 0, listen(serverFD, 16) == 0 else {
+            _ = close(serverFD)
+            expect(false, "bind and listen on local test Unix socket")
+            return
+        }
+
+        final class AtomicFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+            func set() { lock.lock(); value = true; lock.unlock() }
+        }
+        let stopServer = AtomicFlag()
+        let serverDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            defer { _ = close(serverFD); serverDone.signal() }
+            while true {
+                var pfd = pollfd(fd: serverFD, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, 50)
+                if stopServer.get() { break }
+                if ready <= 0 { continue }
+                let conn = accept(serverFD, nil, nil)
+                if conn < 0 { continue }
+                DispatchQueue.global(qos: .utility).async {
+                    defer { _ = close(conn) }
+                    var reqBuf = [UInt8](repeating: 0, count: 4096)
+                    let n = recv(conn, &reqBuf, reqBuf.count, 0)
+                    guard n > 0 else { return }
+                    let req = String(decoding: reqBuf.prefix(n), as: UTF8.self)
+                    let firstLine = req.replacingOccurrences(of: "\r\n", with: "\n")
+                        .split(separator: "\n", maxSplits: 1).first ?? ""
+                    let target = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                    func sendRaw(_ text: String) {
+                        let data = Data(text.utf8)
+                        data.withUnsafeBytes { raw in
+                            var off = 0
+                            while off < raw.count {
+                                let w = send(conn, raw.baseAddress!.advanced(by: off), raw.count - off, 0)
+                                if w <= 0 { break }
+                                off += w
+                            }
+                        }
+                    }
+                    switch target {
+                    case "/localapi/v0/status":
+                        let json = #"{"BackendState":"Running","Self":{"ID":"self-1","HostName":"mac","UserID":7,"TailscaleIPs":["100.64.0.1"]}}"#
+                        let hex = String(json.utf8.count, radix: 16)
+                        sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\(hex)\r\n\(json)\r\n0\r\n\r\n")
+                    case "/localapi/v0/prefs":
+                        let json = #"{"WantRunning":true,"CorpDNS":true,"RouteAll":false,"ExitNodeID":""}"#
+                        sendRaw("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: \(json.utf8.count)\r\n\r\n\(json)")
+                    case "/localapi/v0/files/?waitsec=0":
+                        let body = #"{"PrivateKey":"secret-must-not-leak"}"#
+                        sendRaw("HTTP/1.1 403 Forbidden\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                    case "/localapi/v0/files/?waitsec=25":
+                        // Hold open to exercise instant cancellation and bounded timeout.
+                        Thread.sleep(forTimeInterval: 3.0)
+                    case "/localapi/v0/watch-ipn-bus?mask=22":
+                        let e1 = "{\"State\":6}\n"
+                        let e2 = "{\"Prefs\":{\"WantRunning\":true}}\n"
+                        sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        sendRaw("\(String(e1.utf8.count, radix: 16))\r\n\(e1)\r\n")
+                        Thread.sleep(forTimeInterval: 0.05)
+                        sendRaw("\(String(e2.utf8.count, radix: 16))\r\n\(e2)\r\n0\r\n\r\n")
+                    default:
+                        sendRaw("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found")
+                    }
+                }
+            }
+        }
+        defer {
+            stopServer.set()
+            _ = serverDone.wait(timeout: .now() + 2)
+        }
+
+        let client = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: sockPath))
+        let st = try client.status()
+        expect(st.backendState == "Running" && st.selfNode?.id == "self-1",
+               "native UnixHTTPClient decodes chunked /localapi/v0/status cleanly")
+        let pr = try client.preferences()
+        expect(pr.wantRunning == true && pr.corpDNS == true && pr.routeAll == false,
+               "native UnixHTTPClient handles 100 Continue + Content-Length /localapi/v0/prefs")
+
+        var saw403Redacted = false
+        do { _ = try client.waitingFiles(waitSeconds: 0) }
+        catch TailscaleClientError.httpStatus(let code, let msg) {
+            saw403Redacted = (code == 403 && !msg.contains("secret-must-not-leak"))
+        } catch {}
+        expect(saw403Redacted, "native UnixHTTPClient redacts unexpected JSON bodies on HTTP 403")
+
+        // Instant self-pipe cancellation must wake a blocked long-poll immediately.
+        let cancelTok = CancellationToken()
+        let cancelStart = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) { cancelTok.cancel() }
+        var gotCancelled = false
+        do { _ = try client.waitingFiles(waitSeconds: 25, cancellation: cancelTok) }
+        catch { gotCancelled = isCancellationError(error) }
+        expect(gotCancelled && (ProcessInfo.processInfo.systemUptime - cancelStart) < 0.8,
+               "self-pipe cancellation interrupts blocked UnixHTTPClient long-poll promptly")
+
+        // Timeout check against hung endpoint.
+        let toStart = ProcessInfo.processInfo.systemUptime
+        var gotTimeout = false
+        do {
+            _ = try UnixHTTPClient.request(socketPath: sockPath, path: "/localapi/v0/files/?waitsec=25", timeout: 0.15)
+        } catch { gotTimeout = isTimeoutError(error) }
+        expect(gotTimeout && (ProcessInfo.processInfo.systemUptime - toStart) < 1.0,
+               "native UnixHTTPClient enforces strict monotonic deadline timeout")
+
+        // Peer UID check (when running as regular non-root user).
+        if geteuid() != 0 {
+            var gotUntrusted = false
+            do {
+                _ = try UnixHTTPClient.request(socketPath: sockPath, path: "/localapi/v0/status",
+                                               timeout: 2, requireRootPeer: true)
+            } catch TailscaleClientError.untrustedPeer { gotUntrusted = true }
+            catch {}
+            expect(gotUntrusted, "requireRootPeer rejects non-root Unix socket peer before sending HTTP")
+        }
+
+        // Streaming chunked NDJSON through TailscaleBusWatcher over native Unix socket.
+        let busReceived = DispatchSemaphore(value: 0)
+        let evLock = NSLock()
+        var receivedStates: [Int] = []
+        var sawPrefs = false
+        let liveWatcher = TailscaleBusWatcher(client: client)
+        liveWatcher.onEvent = { ev in
+            evLock.lock()
+            if let s = ev.state { receivedStates.append(s) }
+            if ev.prefs?.wantRunning == true { sawPrefs = true; busReceived.signal() }
+            evLock.unlock()
+        }
+        liveWatcher.start()
+        let gotBus = busReceived.wait(timeout: .now() + 3) == .success
+        liveWatcher.stop()
+        evLock.lock()
+        let busOK = gotBus && receivedStates.contains(6) && sawPrefs
+        evLock.unlock()
+        expect(busOK, "TailscaleBusWatcher streams chunked NDJSON natively over Unix socket")
     }
 }

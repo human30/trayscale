@@ -102,6 +102,7 @@ struct RoutePolicyTests {
         testDualStackHandoffWithDirectTunnelDefault()
         testIPv6ScopedLossAndBlockedBackoffPreserveIPv4()
         testUnusableSlotBlocksBorrowAndOwnership()
+        testChaosInvariants()
         print("\n\(failures == 0 ? "All route policy checks passed." : "\(failures) route policy checks failed.")")
         exit(failures == 0 ? 0 : 1)
     }
@@ -733,5 +734,192 @@ struct RoutePolicyTests {
         expect(v6Unusable.plan().phase == .active && v6Unusable.plan().effectiveFamilies == [.ipv4]
                && v6Unusable.plan().conflictedFamilies == [.ipv6],
                "an unusable IPv6 split route blocks IPv6 while preserving active IPv4")
+    }
+
+    // Deterministic PRNG (SplitMix64) for reproducible stateful chaos verification.
+    private struct SplitMix64 {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9e3779b97f4a7c15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+            z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+            return z ^ (z >> 31)
+        }
+        mutating func int(_ bound: Int) -> Int { Int(next() % UInt64(bound)) }
+        mutating func chance(_ percent: Int) -> Bool { int(100) < percent }
+    }
+
+    static func testChaosInvariants() {
+        var rng = SplitMix64(state: 0x54524159_5343414c)
+        let physV4 = [
+            PhysicalPath(family: .ipv4, gateway: "192.0.2.1", interface: "en0"),
+            PhysicalPath(family: .ipv4, gateway: "198.51.100.1", interface: "en5"),
+            PhysicalPath(family: .ipv4, gateway: "203.0.113.1", interface: "en8")
+        ]
+        let physV6 = [
+            PhysicalPath(family: .ipv6, gateway: "fe80::1", interface: "en0"),
+            PhysicalPath(family: .ipv6, gateway: "fe80::2", interface: "en5"),
+            PhysicalPath(family: .ipv6, gateway: "2001:db8::1", interface: "en8")
+        ]
+        let tunnels = ["utun0", "utun4", "utun9"]
+        let foreignV4Split = halves(.ipv4, "utun99")[0]
+        let foreignV6Split = halves(.ipv6, "utun99")[0]
+        let foreignV4Def = PhysicalPath(family: .ipv4, gateway: "192.0.2.254", interface: "en7").defaultRoute(scoped: false)
+        let connectedLAN = RouteSpec(family: .ipv4, prefix: "192.0.2.0/24", gateway: nil, interface: "en0", scoped: false)
+
+        var invariantViolations = 0
+        var totalSteps = 0
+
+        for _ in 0..<500 {
+            var state = Harness()
+            state.routes = [physV4[0].defaultRoute(scoped: false), connectedLAN]
+            state.owned = []
+            state.unusable = []
+            var helperMarked = Set<RouteSpec>()
+
+            for _ in 0..<12 {
+                totalSteps += 1
+                // Randomly perturb environment: network, tunnel, daemon, conflicts, failures.
+                state.enabled = rng.chance(85)
+                state.running = rng.chance(85)
+                state.selected = rng.chance(75)
+                state.exitNodeAllowsIPv6 = rng.chance(70)
+                state.repair = rng.chance(70)
+                state.tunnel = rng.chance(90) ? tunnels[rng.int(tunnels.count)] : nil
+                state.blockedFamilies = rng.chance(15) ? [.ipv6] : []
+
+                let netMode = rng.int(5)
+                let p4 = physV4[rng.int(physV4.count)]
+                let p6 = physV6[rng.int(physV6.count)]
+                switch netMode {
+                case 0: state.paths = []
+                case 1: state.paths = [p4]
+                case 2: state.paths = [p4, p6]
+                case 3: state.paths = [p4, physV4[(rng.int(2) + 1) % physV4.count]] // possibly ambiguous
+                default: state.paths = [p4, p6]
+                }
+
+                // Randomly ensure/drop OS normal default or inject foreign/unusable routes.
+                if rng.chance(40) {
+                    state.routes.removeAll { $0.isDefault && !$0.scoped }
+                    if rng.chance(75), let cur4 = state.paths.first(where: { $0.family == .ipv4 }) {
+                        state.routes.append(cur4.defaultRoute(scoped: false))
+                    }
+                    if rng.chance(60), let cur6 = state.paths.first(where: { $0.family == .ipv6 }) {
+                        state.routes.append(cur6.defaultRoute(scoped: false))
+                    }
+                }
+                if rng.chance(15) && !state.routes.contains(foreignV4Split) { state.routes.append(foreignV4Split) }
+                else if rng.chance(30) { state.routes.removeAll { $0 == foreignV4Split } }
+                if rng.chance(15) && !state.routes.contains(foreignV6Split) { state.routes.append(foreignV6Split) }
+                else if rng.chance(30) { state.routes.removeAll { $0 == foreignV6Split } }
+                if rng.chance(10) && !state.routes.contains(foreignV4Def) { state.routes.append(foreignV4Def) }
+                else if rng.chance(40) { state.routes.removeAll { $0 == foreignV4Def } }
+                state.unusable = rng.chance(10) ? [halves(.ipv6, "utun7")[1]] : []
+
+                // Reconcile step-by-step and verify every sacred invariant on every plan & action.
+                var converged = false
+                for _ in 0..<24 {
+                    // Simulate journal observation recovery with helper markers.
+                    let obs = state.routes.map { RouteObservation(route: $0, helperMarker: helperMarked.contains($0), usable: true) }
+                        + state.unusable.map { RouteObservation(route: $0, helperMarker: false, usable: false) }
+                    let rec = RouteJournalPolicy.recover(ownedRoutes: state.owned, pendingAction: nil, observations: obs)
+                    state.owned = rec.ownedRoutes
+
+                    let plan = state.plan()
+                    state.owned = plan.retainedOwnership
+
+                    // Invariant 1: Ordinary unscoped OS defaults are NEVER in retainedOwnership.
+                    if state.owned.contains(where: { !$0.mayBeManaged }) { invariantViolations += 1 }
+                    // Invariant 2: Connected LAN route is never targeted.
+                    if plan.actions.contains(where: { $0.route == connectedLAN }) { invariantViolations += 1 }
+                    // Invariant 3: Never delete an unowned or ordinary default route.
+                    for act in plan.actions where act.kind == .delete {
+                        if !state.owned.contains(act.route) || !act.route.mayBeManaged { invariantViolations += 1 }
+                    }
+                    // Invariant 4: Managed routes are never added on a conflicted or blocked family;
+                    // physical default repairs are never added on a blocked family or occupied slot.
+                    for act in plan.actions where act.kind == .add {
+                        if state.blockedFamilies.contains(act.route.family) { invariantViolations += 1 }
+                        if act.managedOwnership {
+                            if plan.conflictedFamilies.contains(act.route.family) { invariantViolations += 1 }
+                        } else {
+                            let occupied = (state.routes + state.unusable).contains { $0.slot == act.route.slot }
+                            if occupied || !act.route.isDefault || act.route.scoped { invariantViolations += 1 }
+                        }
+                        // Invariant 5: Never add split routes unless BOTH unscoped and scoped defaults are observed.
+                        if act.route.isSplit {
+                            let hasUnscoped = state.routes.contains { $0.family == act.route.family && $0.isDefault && !$0.scoped }
+                            let hasScoped = state.routes.contains { $0.family == act.route.family && $0.isDefault && $0.scoped }
+                            if !hasUnscoped || !hasScoped { invariantViolations += 1 }
+                        }
+                    }
+
+                    guard let action = plan.actions.first else {
+                        converged = true
+                        break
+                    }
+                    // Simulate occasional subprocess failure/timeout + journal recovery.
+                    if rng.chance(8) {
+                        let applied = rng.chance(50)
+                        if applied {
+                            if action.kind == .add {
+                                if !state.routes.contains(action.route) {
+                                    state.routes.append(action.route)
+                                    if action.managedOwnership { helperMarked.insert(action.route) }
+                                }
+                            } else {
+                                state.routes.removeAll { $0 == action.route }
+                                helperMarked.remove(action.route)
+                            }
+                        }
+                        let upd = RouteJournalPolicy.recordOutcome(ownedRoutes: state.owned, action: action, outcome: .failed)
+                        // Query failure (nil) must preserve pending intent.
+                        let stillPending = RouteJournalPolicy.recover(ownedRoutes: upd.ownedRoutes, pendingAction: upd.pendingAction, observations: nil)
+                        if stillPending.pendingAction != action { invariantViolations += 1 }
+                        let freshObs = state.routes.map { RouteObservation(route: $0, helperMarker: helperMarked.contains($0), usable: true) }
+                            + state.unusable.map { RouteObservation(route: $0, helperMarker: false, usable: false) }
+                        let resolved = RouteJournalPolicy.recover(ownedRoutes: stillPending.ownedRoutes, pendingAction: stillPending.pendingAction, observations: freshObs)
+                        state.owned = resolved.ownedRoutes
+                        if resolved.pendingAction != nil { invariantViolations += 1 }
+                        continue
+                    }
+
+                    let outcome: RouteActionOutcome
+                    switch action.kind {
+                    case .add:
+                        if state.routes.contains(action.route) { outcome = .alreadyPresent }
+                        else {
+                            state.routes.append(action.route)
+                            if action.managedOwnership { helperMarked.insert(action.route) }
+                            outcome = .added
+                        }
+                    case .delete:
+                        if state.routes.contains(action.route) {
+                            state.routes.removeAll { $0 == action.route }
+                            helperMarked.remove(action.route)
+                            outcome = .deleted
+                        } else { outcome = .notFound }
+                    }
+                    state.owned = RoutePolicy.updatedOwnership(current: state.owned, action: action, outcome: outcome)
+                }
+                if !converged { invariantViolations += 1 }
+            }
+
+            // Invariant 6: Clean disable removes 100% of owned routes and preserves foreign + LAN routes.
+            let foreignBefore = state.routes.filter { !helperMarked.contains($0) }
+            state.enabled = false
+            state.repair = false
+            state.blockedFamilies = []
+            _ = state.settle()
+            if !state.owned.isEmpty { invariantViolations += 1 }
+            for kept in foreignBefore {
+                if !state.routes.contains(kept) { invariantViolations += 1 }
+            }
+            if !state.routes.contains(connectedLAN) { invariantViolations += 1 }
+        }
+        expect(invariantViolations == 0,
+               "500 randomized multi-step chaos scenarios (\(totalSteps) transitions) upheld all safety invariants (violations=\(invariantViolations))")
     }
 }

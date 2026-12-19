@@ -51,8 +51,20 @@ private enum MenuBarIconState {
 // Pure AppKit/CoreGraphics vector icons: a crisp 3x3 dot-matrix template icon
 // for the menu bar (adapts automatically to Light/Dark mode) and a rounded
 // squircle application icon for alerts, notifications, and Finder.
+@MainActor
 private enum TrayscaleIcons {
+    private static var menuBarCache: [MenuBarIconState: NSImage] = [:]
+    private static var symbolCache: [String: NSImage] = [:]
+
+    static func symbol(_ name: String) -> NSImage? {
+        if let cached = symbolCache[name] { return cached }
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        symbolCache[name] = img
+        return img
+    }
+
     static func menuBarIcon(state: MenuBarIconState) -> NSImage {
+        if let cached = menuBarCache[state] { return cached }
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             // 3x3 dot coordinates (row 0 = bottom, row 2 = top in non-flipped coords).
@@ -128,10 +140,11 @@ private enum TrayscaleIcons {
             return true
         }
         image.isTemplate = true
+        menuBarCache[state] = image
         return image
     }
 
-    static func appIconImage(dimension: CGFloat = 512) -> NSImage {
+    static func appIconImage(dimension: CGFloat = 256) -> NSImage {
         let size = NSSize(width: dimension, height: dimension)
         let image = NSImage(size: size, flipped: false) { _ in
             let inset = dimension * 0.08
@@ -210,8 +223,15 @@ struct ExitChoice: Equatable {
     }
 
     func matches(_ status: TailscaleStatus) -> Bool {
-        guard status.backendState == "Running", status.selfNode?.id == localID, let peers = status.peer else { return false }
-        let owners = peers.values.filter { $0.ips?.contains(target.address) == true }
+        guard status.backendState == "Running", status.selfNode?.id == localID,
+              let canonicalTarget = TailscaleNetworkHelpers.canonicalIP(target.address),
+              let peers = status.peer else { return false }
+        if status.selfNode?.ips?.contains(where: { TailscaleNetworkHelpers.canonicalIP($0) == canonicalTarget }) == true {
+            return false
+        }
+        let owners = peers.values.filter { peer in
+            peer.ips?.contains { TailscaleNetworkHelpers.canonicalIP($0) == canonicalTarget } == true
+        }
         guard owners.count == 1, let peer = owners.first else { return false }
         return target.matches(peer) && peer.online == true && peer.offersIPv4Default
     }
@@ -219,17 +239,29 @@ struct ExitChoice: Equatable {
     func prepare(readStatus: () throws -> TailscaleStatus, readPreferences: () throws -> DaemonPreferences,
                  prepareHelper: () throws -> RouteHelperStatus, ping: () throws -> PingResult) throws {
         let changed = RouteHelperClientError.notPrepared("The Exit Node or connection changed. Reopen the menu and try again.")
-        let helper = try prepareHelper()
+        guard let canonicalTarget = TailscaleNetworkHelpers.canonicalIP(target.address) else { throw changed }
+        // Fail fast on stale peer/preference state before probing or reconciling.
         guard matches(try readStatus()) else { throw changed }
+        let beforePrefs = try readPreferences()
+        guard beforePrefs.wantRunning == true, !beforePrefs.advertisesExitNode,
+              ExitSelection(beforePrefs) == previous else { throw changed }
         // Online can stay true after the remote interface goes down.
         let noReply = RouteHelperClientError.notPrepared("The Exit Node did not respond. Check its connection and try again.")
         let reply: PingResult
         do { reply = try ping() }
-        catch TailscaleClientError.commandFailed(let result) where result.isTransientTimeout { throw noReply }
-        guard reply.ip == target.address, reply.err?.isEmpty != false,
-              let latency = reply.latencySeconds, latency >= 0 else {
+        catch {
+            if isTimeoutError(error) { throw noReply }
+            throw error
+        }
+        guard reply.isLocalIP != true,
+              let replyIP = reply.ip, TailscaleNetworkHelpers.canonicalIP(replyIP) == canonicalTarget,
+              reply.err?.isEmpty != false,
+              let latency = reply.latencySeconds, latency.isFinite, latency >= 0 else {
             throw noReply
         }
+        // Reconcile the helper AFTER the live ping so route readiness is fresh
+        // right before `tailscale set`, never stale or expired across a 3s ping.
+        let helper = try prepareHelper()
         guard matches(try readStatus()) else { throw changed }
         let live = try readPreferences()
         guard live.wantRunning == true, !live.advertisesExitNode, ExitSelection(live) == previous else { throw changed }
@@ -290,10 +322,20 @@ private enum ManagedRoutingOperations {
         let helper = RouteHelperClient()
         let deadline = ProcessInfo.processInfo.systemUptime + 6
         var previousUpdate: TimeInterval?
+        var previousSequence: UInt64?
+        let pollSchedule: [TimeInterval] = [0.03, 0.06, 0.1, 0.15, 0.2]
+        var pollIndex = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
-            let response = try helper.request(previousUpdate == nil ? .reconcile : .status,
-                                              timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let response: RouteHelperResponse
+            do {
+                response = try helper.request(previousUpdate == nil ? .reconcile : .status,
+                                              timeout: min(4, remaining), cancellation: cancellation)
+            } catch RouteHelperClientError.cancelled {
+                throw TailscaleClientError.cancelled
+            }
             guard response.ok, let status = response.status else {
                 throw RouteHelperClientError.notPrepared(response.error ?? "The routing helper could not prepare this connection.")
             }
@@ -301,7 +343,9 @@ private enum ManagedRoutingOperations {
                 throw RouteHelperClientError.notPrepared("Enable Managed Exit Routing before selecting an Exit Node.")
             }
             if let previousUpdate {
-                if status.observedSinceReconcile(previousUpdate: previousUpdate, now: Date().timeIntervalSince1970) {
+                if status.observedSinceReconcile(previousUpdate: previousUpdate,
+                                                 previousSequence: previousSequence,
+                                                 now: Date().timeIntervalSince1970) {
                     if ["error", "disabled", "blocked", "conflict"].contains(status.phase) {
                         throw RouteHelperClientError.notPrepared(status.message)
                     }
@@ -309,24 +353,39 @@ private enum ManagedRoutingOperations {
                 }
             } else {
                 previousUpdate = status.updatedAt
+                previousSequence = status.observationSequence
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            let delay = pollSchedule[min(pollIndex, pollSchedule.count - 1)]
+            pollIndex += 1
+            guard cancellation.wait(for: delay) else { throw TailscaleClientError.cancelled }
         }
         throw RouteHelperClientError.notPrepared("Managed routing is not ready yet. Check its status and try again after it identifies the physical connection and Tailscale interface.")
     }
 
     static func disableAfterClearing(cancellation: CancellationToken) throws -> RouteHelperResponse {
         let helper = RouteHelperClient()
-        _ = try helper.request(.reconcile)
+        do { _ = try helper.request(.reconcile, cancellation: cancellation) }
+        catch RouteHelperClientError.cancelled { throw TailscaleClientError.cancelled }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         var lastResponse: RouteHelperResponse?
-        repeat {
+        let pollSchedule: [TimeInterval] = [0.05, 0.1, 0.2, 0.3]
+        var pollIndex = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
-            let response = try helper.request(.disable, timeout: min(4, deadline - ProcessInfo.processInfo.systemUptime))
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let response: RouteHelperResponse
+            do {
+                response = try helper.request(.disable, timeout: min(4, remaining), cancellation: cancellation)
+            } catch RouteHelperClientError.cancelled {
+                throw TailscaleClientError.cancelled
+            }
             lastResponse = response
             if response.ok { return response }
-            Thread.sleep(forTimeInterval: 0.3)
-        } while ProcessInfo.processInfo.systemUptime < deadline
+            let delay = pollSchedule[min(pollIndex, pollSchedule.count - 1)]
+            pollIndex += 1
+            guard cancellation.wait(for: delay) else { throw TailscaleClientError.cancelled }
+        }
         return lastResponse ?? RouteHelperResponse(ok: false, error: "The helper has not finished clearing the previous Exit Node. Try disabling managed routing again.")
     }
 }
@@ -445,12 +504,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var status: TailscaleStatus? {
         didSet {
             if egressToken != nil {
-                let oldExit = peers.first { $0.exitNode == true }?.transferTarget
-                let newExit = status?.peer?.values.first { $0.exitNode == true }
-                if let oldExit, let newExit {
-                    if !oldExit.matches(newExit) { cancelEgressCheck() }
-                } else if oldExit != nil || newExit != nil {
+                if oldValue?.backendState != status?.backendState || oldValue?.selfNode?.id != status?.selfNode?.id {
                     cancelEgressCheck()
+                } else {
+                    let oldExit = peers.first { $0.exitNode == true }?.transferTarget
+                    let newExit = status?.peer?.values.first { $0.exitNode == true }
+                    if let oldExit, let newExit {
+                        if !oldExit.matches(newExit) { cancelEgressCheck() }
+                    } else if oldExit != nil || newExit != nil {
+                        cancelEgressCheck()
+                    }
                 }
             }
             // Build the menu's device lists once per snapshot, not on each
@@ -478,7 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var profileRefresh = StatusRefreshQueue()
     private var lastProfileRefresh: TimeInterval?
     private var pingCache: [String: (summary: String, date: Date)] = [:]
-    private var pingInFlight: Set<String> = []
+    private var pingInFlight: [String: CancellationToken] = [:]
     private var egressToken: CancellationToken?
     private var canCheckEgress: Bool {
         egressToken == nil && controlToken == nil && !routingCommandInFlight && !sleeping && !terminating
@@ -488,8 +551,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hovering = false
     private var statusRefresh = StatusRefreshQueue()
     private var lastIcon: MenuBarIconState?
-    private var refreshTimer: Timer?
-    private var routingTimer: Timer?
+    private var periodicRefreshWork: DispatchWorkItem?
+    private var routingPollWork: DispatchWorkItem?
     private var routingStatus: RouteHelperStatus? {
         didSet {
             if egressToken != nil, oldValue?.physicalInterface != routingStatus?.physicalInterface ||
@@ -503,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var routingPollInFlight = false
     private var routingCommandInFlight = false
     private var routingGeneration = 0
-    private var lastRoutingPoll: Date?
+    private var lastRoutingPollUptime: TimeInterval?
     private var refreshWork: DispatchWorkItem?
     private var watchError: String?
     private var statusError: String?
@@ -512,7 +575,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastNotice: RecentNotice?
     private var terminating = false
     private var sleeping = false
+    private var preflightToken: CancellationToken?
     private var controlToken: CancellationToken?
+    private var controlStatusLabel: String?
     private var sends: [UUID: (String, CancellationToken)] = [:]
     private var validatingSelection = false
     private var dropGeneration = 0
@@ -657,14 +722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startBusWatcher()
         refreshStatus()
         refreshRoutingHelper(force: true)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshStatus() }
-        }
-        if let timer = refreshTimer { RunLoop.main.add(timer, forMode: .common) }
-        routingTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshRoutingHelper() }
-        }
-        if let timer = routingTimer { RunLoop.main.add(timer, forMode: .common) }
+        schedulePeriodicRefresh()
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -673,10 +731,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
         logger.info("Stopping Trayscale subprocesses")
-        refreshTimer?.invalidate()
-        routingTimer?.invalidate()
+        periodicRefreshWork?.cancel(); periodicRefreshWork = nil
+        routingPollWork?.cancel(); routingPollWork = nil
         refreshWork?.cancel()
+        cancelEgressCheck()
+        preflightToken?.cancel()
         controlToken?.cancel()
+        receiveToken?.cancel()
+        sends.values.forEach { $0.1.cancel() }
+        pingInFlight.values.forEach { $0.cancel() }
         stopInboxWait()
         watcher?.stop()
         ProcessExecutor.shared.cancelAllAndWait(timeout: 2.5)
@@ -685,7 +748,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func willSleep() {
         sleeping = true
+        periodicRefreshWork?.cancel(); periodicRefreshWork = nil
+        routingPollWork?.cancel(); routingPollWork = nil
+        refreshWork?.cancel(); refreshWork = nil
         cancelEgressCheck()
+        preflightToken?.cancel()
         statusRefresh.invalidate()
         profileRefresh.invalidate()
         lastProfileRefresh = nil
@@ -699,6 +766,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher?.reconnect()
         refreshStatus()
         refreshRoutingHelper(force: true)
+        schedulePeriodicRefresh()
+    }
+
+    private func schedulePeriodicRefresh() {
+        periodicRefreshWork?.cancel()
+        periodicRefreshWork = nil
+        guard !terminating, !sleeping else { return }
+        // With a healthy IPN event stream pushing state/prefs immediately and
+        // instant ~1ms native refresh on menu open, idle background polls need
+        // only run every 120s (20s when recovering from stream/daemon loss).
+        let interval: TimeInterval = (watchError == nil && daemonReachable && running && openMenu == nil) ? 120 : 20
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.periodicRefreshWork = nil
+            self.refreshStatus()
+            self.schedulePeriodicRefresh()
+        }
+        periodicRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     private func startBusWatcher() {
@@ -791,6 +877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 else { self.stopInboxWait() }
                 self.updateIcon()
+                self.schedulePeriodicRefresh()
                 completions.forEach { $0() }
             }
         }
@@ -798,6 +885,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func resetProfileState() {
         cancelEgressCheck()
+        pingInFlight.values.forEach { $0.cancel() }
+        pingInFlight.removeAll()
         profileRefresh.invalidate()
         lastProfileRefresh = nil
         profiles = []
@@ -815,16 +904,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastProfileRefresh = now
         let currentClient = client!
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let list = (try? currentClient.profiles()) ?? []
-            let current = try? currentClient.currentProfile()
+            let listResult = Result { try currentClient.profiles() }
+            let currentResult = Result { try currentClient.currentProfile() }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 guard self.profileRefresh.finish() != nil else {
                     self.refreshProfiles()
                     return
                 }
-                self.profiles = list
-                self.currentProfileID = current?.id
+                if case .success(let list) = listResult {
+                    self.profiles = list
+                } else {
+                    // Retry on the next refresh instead of hiding accounts for 60s.
+                    self.lastProfileRefresh = nil
+                }
+                if case .success(let current) = currentResult {
+                    self.currentProfileID = current?.id
+                }
             }
         }
     }
@@ -859,7 +955,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let transfers = sends.count + (receiveToken == nil ? 0 : 1)
         let transferSuffix = transfers > 0 ? " · \(transfers) \(transfers == 1 ? "transfer" : "transfers")" : ""
         let routingSuffix = hasExit ? " · Exit routing: \(routingSummary)" : ""
-        let detail = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)"
+        let controlSuffix = controlStatusLabel.map { " · \($0)" } ?? ""
+        let detail = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)\(controlSuffix)"
         if button.toolTip != detail {
             button.toolTip = detail
             button.setAccessibilityLabel(detail)
@@ -877,11 +974,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 @MainActor
 private extension AppDelegate {
+    private var routingPollInterval: TimeInterval {
+        if openMenu != nil { return 2 }
+        if routingStatus == nil { return 60 }
+        guard managedRoutingEnabled, routingError == nil, let snapshot = routingStatus else { return 30 }
+        switch snapshot.phase {
+        case "preparing", "restoring", "waiting", "conflict", "error", "degraded", "blocked":
+            return 2
+        case "active", "partial":
+            return 5
+        case "ready":
+            return preferences?.hasExitNode == true ? 2 : 10
+        default:
+            return 5
+        }
+    }
+
+    private func scheduleNextRoutingPoll() {
+        routingPollWork?.cancel()
+        routingPollWork = nil
+        guard !terminating, !sleeping else { return }
+        let delay = routingPollInterval
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.routingPollWork = nil
+            self.refreshRoutingHelper()
+        }
+        routingPollWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func refreshRoutingHelper(force: Bool = false) {
-        guard !terminating, !sleeping, !routingPollInFlight, !routingCommandInFlight, controlToken == nil else { return }
-        let interval: TimeInterval = managedRoutingEnabled && routingError == nil ? 2 : 10
-        if !force, let last = lastRoutingPoll, Date().timeIntervalSince(last) < interval { return }
-        lastRoutingPoll = Date()
+        guard !terminating, !sleeping else { return }
+        guard !routingPollInFlight, !routingCommandInFlight, controlToken == nil else {
+            scheduleNextRoutingPoll()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = lastRoutingPollUptime, now - last < routingPollInterval {
+            scheduleNextRoutingPoll()
+            return
+        }
+        routingPollWork?.cancel()
+        routingPollWork = nil
+        lastRoutingPollUptime = now
         routingPollInFlight = true
         let generation = routingGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -889,15 +1025,17 @@ private extension AppDelegate {
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.routingPollInFlight = false
-                guard self.routingGeneration == generation else { return }
-                switch result {
-                case .success(let response): self.applyRoutingResponse(response)
-                case .failure(let error):
-                    self.routingError = error.localizedDescription
-                    // Keep only the last-known opt-in state, never treat stale
-                    // route flags as current when the service is unavailable.
-                    self.updateIcon()
+                if self.routingGeneration == generation {
+                    switch result {
+                    case .success(let response): self.applyRoutingResponse(response)
+                    case .failure(let error):
+                        self.routingError = error.localizedDescription
+                        // Keep only the last-known opt-in state, never treat stale
+                        // route flags as current when the service is unavailable.
+                        self.updateIcon()
+                    }
                 }
+                self.scheduleNextRoutingPoll()
             }
         }
     }
@@ -1071,7 +1209,7 @@ private extension AppDelegate {
         if let error = routingError { lines.append("Error: \(error)") }
         lines.append("The helper checks OS routes. This does not verify your external IP address or DNS path.")
         lines.append("Existing LAN and other more-specific routes are preserved. The helper keeps managing routes when this menu app quits.")
-        showAlert("Managed Exit Routing", lines.joined(separator: "\n\n"))
+        showCopyableAlert("Managed Exit Routing", lines.joined(separator: "\n\n"), copyButtonTitle: "Copy Details")
     }
 
     @objc func showRoutingHelperSetup() {
@@ -1128,7 +1266,7 @@ private extension AppDelegate {
 
     func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true, symbol: String? = nil) -> NSMenuItem {
         let result = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        if let symbol { result.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        if let symbol { result.image = TrayscaleIcons.symbol(symbol) }
         result.target = self
         result.isEnabled = enabled && action != nil
         return result
@@ -1153,7 +1291,7 @@ private extension AppDelegate {
         let stateSymbol = daemonReachable && running ? "checkmark.circle.fill" :
             (!daemonReachable && statusRefresh.inFlight ? "ellipsis.circle" : "minus.circle")
         menu.addItem(item(headline, symbol: stateSymbol))
-        let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : "Updating settings…",
+        let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : (controlStatusLabel ?? "Updating settings…"),
                           #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight,
                           symbol: "power")
         menu.addItem(toggle)
@@ -1184,7 +1322,15 @@ private extension AppDelegate {
             exitMenu.autoenablesItems = false
             appendRoutingMenu(to: exitMenu)
             exitMenu.addItem(.separator())
-            let exitNodes = peers.filter { $0.exitNodeOption == true }
+            let exitNodes = peers.filter { $0.exitNodeOption == true }.sorted { lhs, rhs in
+                let lActive = lhs.exitNode == true
+                let rActive = rhs.exitNode == true
+                if lActive != rActive { return lActive }
+                let lOnline = lhs.online == true
+                let rOnline = rhs.online == true
+                if lOnline != rOnline { return lOnline }
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+            }
             let active = peers.first { $0.exitNode == true }
             let advertising = preferences?.advertisesExitNode == true
             let prefsReady = preferences != nil
@@ -1199,7 +1345,10 @@ private extension AppDelegate {
                 none.toolTip = "Trayscale checks that the helper can recover the default route before clearing this selection."
             }
             exitMenu.addItem(none)
-            if !exitNodes.isEmpty { exitMenu.addItem(.separator()) }
+            exitMenu.addItem(.separator())
+            if exitNodes.isEmpty {
+                exitMenu.addItem(item("No Exit Nodes available on this tailnet"))
+            }
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
                 let choice = ExitChoice(peer: peer, localID: status?.selfNode?.id, preferences: preferences)
@@ -1217,8 +1366,13 @@ private extension AppDelegate {
                     entry.toolTip = "Waiting for an online device with a confirmed identity and address."
                 } else if !helperReady {
                     entry.toolTip = "Open Managed Exit Routing and wait for the helper to be ready."
+                } else if let busy = controlStatusLabel {
+                    entry.toolTip = busy
                 } else {
-                    entry.toolTip = "Check Managed Exit Routing for the observed routes after selection."
+                    let capability = peer.offersIPv6Default
+                        ? "Advertises IPv4 and IPv6 default routes."
+                        : "IPv4 only (does not advertise ::/0)."
+                    entry.toolTip = "\(capability) Check Managed Exit Routing for the observed routes after selection."
                 }
                 exitMenu.addItem(entry)
             }
@@ -1424,7 +1578,7 @@ private extension AppDelegate {
         }
         sub.addItem(.separator())
         if let pingIP = peer.ipv4Address ?? peer.ipv6Address {
-            let busy = pingInFlight.contains(pingIP)
+            let busy = pingInFlight[pingIP] != nil
             let pingItem = item(busy ? "Pinging \(cleanLabel(peer.displayName))…" : "Ping \(cleanLabel(peer.displayName))",
                                 #selector(pingPeer(_:)), enabled: !busy)
             pingItem.representedObject = PingTarget(name: peer.displayName, ip: pingIP)
@@ -1505,7 +1659,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.4")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.6.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -1519,7 +1673,7 @@ private extension AppDelegate {
         lines.append("Managed Routing: \(routingSummary)")
         if let error = routingError { lines.append("Routing Helper Error: \(error)") }
         lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
-        showAlert("Trayscale Installation & Connection Info", lines.joined(separator: "\n\n"))
+        showCopyableAlert("Trayscale Installation & Connection Info", lines.joined(separator: "\n\n"), copyButtonTitle: "Copy Diagnostics")
     }
 
     func showAlert(_ title: String, _ message: String) {
@@ -1530,6 +1684,22 @@ private extension AppDelegate {
             alert.informativeText = String(message.prefix(5000))
             alert.addButton(withTitle: "OK")
             alert.runModal()
+        }
+    }
+
+    func showCopyableAlert(_ title: String, _ message: String, copyButtonTitle: String) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = title
+            let clipped = String(message.prefix(5000))
+            alert.informativeText = clipped
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: copyButtonTitle)
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(clipped, forType: .string)
+            }
         }
     }
 
@@ -1572,20 +1742,26 @@ private extension AppDelegate {
 
     @objc func pingPeer(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? PingTarget,
-              !pingInFlight.contains(target.ip), !terminating else { return }
-        pingInFlight.insert(target.ip)
+              pingInFlight[target.ip] == nil, !terminating else { return }
+        let token = CancellationToken()
+        pingInFlight[target.ip] = token
         let currentClient = client!
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try currentClient.ping(ip: target.ip) }
+            let result = Result { try currentClient.ping(ip: target.ip, cancellation: token) }
             DispatchQueue.main.async {
-                guard let self, !self.terminating else { return }
-                self.pingInFlight.remove(target.ip)
+                guard let self, !self.terminating, self.pingInFlight[target.ip] === token else { return }
+                self.pingInFlight.removeValue(forKey: target.ip)
+                if self.pingCache.count >= 64,
+                   let oldest = self.pingCache.min(by: { $0.value.date < $1.value.date })?.key {
+                    self.pingCache.removeValue(forKey: oldest)
+                }
                 switch result {
                 case .success(let reply):
                     let summary = reply.formattedSummary
                     self.pingCache[target.ip] = (summary, Date())
                     self.notify("Ping \(target.name)", summary)
                 case .failure(let error):
+                    if isCancellationError(error) { return }
                     let message = error.localizedDescription
                     self.pingCache[target.ip] = ("Error", Date())
                     self.notify("Ping \(target.name) Failed", message)
@@ -1668,9 +1844,10 @@ private extension AppDelegate {
     @objc func switchProfile(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               TailscaleNetworkHelpers.isValidProfileID(id) else { return }
+        let label = profiles.first(where: { $0.id == id })?.displayLabel ?? id
         runControl(["switch", id],
                    successTitle: "Account Switched",
-                   successMessage: "Switched Tailscale profile to \(id).")
+                   successMessage: "Switched Tailscale profile to \(label).")
     }
 
     @objc func toggleAdvertiseExitNode() {
@@ -1714,6 +1891,15 @@ private extension AppDelegate {
             notify("Exit Node Not Changed", "Stop advertising this Mac as an Exit Node before selecting another Exit Node.")
             return
         }
+        // Avoid redundant ping + CLI roundtrip if this exact peer is already pinned.
+        let sameID = choice.target.peerID != nil && preferences.exitNodeID == choice.target.peerID
+        let sameIP = (preferences.exitNodeID?.isEmpty != false)
+            && TailscaleNetworkHelpers.canonicalIP(preferences.exitNodeIP ?? "") == TailscaleNetworkHelpers.canonicalIP(choice.target.address)
+        if (sameID || sameIP) && preferences.autoExitNode?.isEmpty != false {
+            refreshStatus()
+            refreshRoutingHelper(force: true)
+            return
+        }
         // Deliberately omit --exit-node-allow-lan-access: preserve the current preference.
         runControl(["set", "--exit-node=\(choice.target.address)"],
                    successTitle: "Exit Node Selection Saved",
@@ -1751,17 +1937,25 @@ private extension AppDelegate {
         let expectedExit = ExitSelection(preferences)
         cancelEgressCheck()
         let token = CancellationToken()
+        let preToken = CancellationToken()
         controlToken = token
+        preflightToken = preToken
+        switch routing {
+        case .selectExitNode: controlStatusLabel = "Checking Exit Node…"
+        case .clearExitNode, .disableAfterClear: controlStatusLabel = "Clearing Exit Node…"
+        case .ordinary: controlStatusLabel = "Updating settings…"
+        }
         routingGeneration += 1
+        updateIcon()
         let currentClient = client!
         let shouldReconcile = managedRoutingEnabled || routing != .ordinary
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Result { () -> ControlOutcome in
                 if routing == .clearExitNode || routing == .disableAfterClear {
                     let plan = try ExitClearPlan.prepare(expected: expectedExit,
-                                                         readPreferences: { try currentClient.preferences(cancellation: token) },
-                                                         prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: token) })
-                    if token.isCancelled { throw TailscaleClientError.cancelled }
+                                                         readPreferences: { try currentClient.preferences(cancellation: preToken) },
+                                                         prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: preToken) })
+                    if token.isCancelled || preToken.isCancelled { throw TailscaleClientError.cancelled }
                     switch plan {
                     case .alreadyClear: return .alreadyClear
                     case .selectionChanged:
@@ -1771,11 +1965,11 @@ private extension AppDelegate {
                     }
                 } else if case .selectExitNode(let choice) = routing {
                     try choice.prepare(
-                        readStatus: { try currentClient.status(cancellation: token) },
-                        readPreferences: { try currentClient.preferences(cancellation: token) },
-                        prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: token) },
-                        ping: { try currentClient.ping(ip: choice.target.address, timeout: 3, cancellation: token) })
-                    if token.isCancelled { throw TailscaleClientError.cancelled }
+                        readStatus: { try currentClient.status(cancellation: preToken) },
+                        readPreferences: { try currentClient.preferences(cancellation: preToken) },
+                        prepareHelper: { try ManagedRoutingOperations.prepareSelection(cancellation: preToken) },
+                        ping: { try currentClient.ping(ip: choice.target.address, timeout: 3, cancellation: preToken) })
+                    if token.isCancelled || preToken.isCancelled { throw TailscaleClientError.cancelled }
                 }
                 // Bare `up` preserves existing non-default preferences. The timeout belongs to this runner.
                 let result = currentClient.runCLI(args, timeout: 30, cancellation: token)
@@ -1786,7 +1980,7 @@ private extension AppDelegate {
                         if result.succeeded && routing == .disableAfterClear {
                             helperResponse = try ManagedRoutingOperations.disableAfterClearing(cancellation: token)
                         } else {
-                            helperResponse = try RouteHelperClient().request(.reconcile)
+                            helperResponse = try RouteHelperClient().request(.reconcile, cancellation: token)
                         }
                         if let response = helperResponse, !response.ok {
                             helperError = response.error ?? "Managed route reconciliation was not accepted."
@@ -1798,12 +1992,24 @@ private extension AppDelegate {
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.controlToken = nil
+                self.preflightToken = nil
+                self.controlStatusLabel = nil
+                self.updateIcon()
                 switch outcome {
                 case .failure(let error):
-                    self.notify("Exit Node Not Changed", error.localizedDescription)
+                    let cancelled: Bool
+                    if isCancellationError(error) { cancelled = true }
+                    else if case RouteHelperClientError.cancelled = error { cancelled = true }
+                    else { cancelled = false }
+                    if cancelled {
+                        self.notify("Settings Request Cancelled", "Refreshed the current connection status.", system: false)
+                    } else {
+                        let title = routing == .disableAfterClear ? "Managed Routing Not Disabled" : "Exit Node Not Changed"
+                        self.notify(title, error.localizedDescription)
+                        if self.routingStatus == nil { self.showRoutingHelperSetup() }
+                    }
                     self.refreshRoutingHelper(force: true)
                     self.refreshStatus()
-                    if self.routingStatus == nil { self.showRoutingHelperSetup() }
                     return
                 case .success(.alreadyClear):
                     if routing == .disableAfterClear { self.performRoutingCommand(.disable) }
@@ -1814,7 +2020,7 @@ private extension AppDelegate {
                     self.refreshRoutingHelper(force: true)
                     self.explainExitRecovery()
                 case .success(.completed(let result, let helperResponse, let helperError)):
-                    if args.first == "switch" { self.resetProfileState() }
+                    if args.first == "switch" && result.succeeded { self.resetProfileState() }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
                     else if let error = helperError { self.routingError = error }
                     self.refreshRoutingHelper(force: true)
@@ -1948,7 +2154,7 @@ private extension AppDelegate {
     }
 
     func send(_ selection: DropSelection, to target: TransferTarget) {
-        guard !terminating, running, daemonReachable else {
+        guard !terminating, !sleeping, running, daemonReachable else {
             notify("Taildrop Unavailable", "Tailscale is not connected.")
             return
         }
@@ -2070,8 +2276,8 @@ private extension AppDelegate {
                         self.startReceive(manual: false)
                     }
                 case .failure(let error):
-                    if case TailscaleClientError.cancelled = error { return }
-                    if case TailscaleClientError.commandFailed(let cmd) = error, cmd.isTransientTimeout {
+                    if isCancellationError(error) { return }
+                    if isTimeoutError(error) {
                         self.consecutiveInboxTimeouts += 1
                         if self.consecutiveInboxTimeouts < 3 {
                             // Transient long-poll timeout during sleep/wake or daemon rebind:
@@ -2079,7 +2285,7 @@ private extension AppDelegate {
                             self.retryInboxLater()
                             return
                         }
-                        // Normalize varying curl millisecond counts so repeated timeouts
+                        // Normalize timeout phrasing so repeated timeouts
                         // deduplicate cleanly and never spam system banners.
                         let friendly = "Timed out waiting for Taildrop inbox updates. Trayscale will keep retrying automatically."
                         if self.lastInboxError != friendly {

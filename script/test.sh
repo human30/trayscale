@@ -13,6 +13,29 @@ bash -n "$ROOT_DIR/script/test.sh"
 bash -n "$ROOT_DIR/script/install_route_helper.sh"
 bash -n "$ROOT_DIR/script/uninstall_route_helper.sh"
 printf '%s\n' 'PASS: shell syntax'
+INSTALLER_VER="$(awk '$1 == "plist_string" && $2 == "CFBundleShortVersionString" { print $3; exit }' "$ROOT_DIR/install.sh")"
+HELPER_VER="$(sed -n 's/.*RouteHelperStatus(helperVersion: "\([^"]*\)").*/\1/p' "$ROOT_DIR/TrayscaleRouteHelper.swift" | head -n 1)"
+APP_FALLBACK_VER="$(sed -n 's/.*CFBundleShortVersionString.*?? "\([^"]*\)".*/\1/p' "$ROOT_DIR/Trayscale.swift" | head -n 1)"
+if [ -z "$INSTALLER_VER" ] || [ "$INSTALLER_VER" != "$HELPER_VER" ] || [ "$INSTALLER_VER" != "$APP_FALLBACK_VER" ]; then
+    printf 'FAIL: version mismatch (install.sh=%s, helper=%s, app=%s)\n' "$INSTALLER_VER" "$HELPER_VER" "$APP_FALLBACK_VER" >&2
+    exit 1
+fi
+printf 'PASS: version consistency (%s)\n' "$INSTALLER_VER"
+if command -v python3 >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    python3 - "$ROOT_DIR" <<'PY'
+import subprocess, sys
+root = sys.argv[1]
+files = subprocess.check_output(["git", "-C", root, "ls-files"]).decode().splitlines()
+for rel in files:
+    text = open(f"{root}/{rel}", "rb").read().decode("utf-8", errors="replace")
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3 or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F:
+            print(f"FAIL: unexpected Hangul character in tracked file {rel}", file=sys.stderr)
+            sys.exit(1)
+print(f"PASS: zero Hangul across {len(files)} tracked files")
+PY
+fi
 if command -v python3 >/dev/null 2>&1; then
     python3 "$ROOT_DIR/tests/install_test.py"
     python3 "$ROOT_DIR/tests/route_helper_install_test.py"

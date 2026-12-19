@@ -1,3 +1,25 @@
+# Trayscale v2.6.0 validation
+
+## Native LocalAPI transport, preflight ordering, lightweight idle architecture, and invariant fuzzing
+
+- Local `AF_UNIX` HTTP/1.1 fixture tests in `tests/CoreTests.swift` verify chunked transfer decoding (including bytewise framing, chunk extensions, split JSON across chunks, trailers, and 200 deterministic randomized fragmentation trials), `100 Continue` interim responses, `Content-Length` framing, HTTP request/response smuggling rejection (`Transfer-Encoding` + `Content-Length` and duplicate `Transfer-Encoding`), HTTP 403 JSON redaction, strict monotonic timeouts, self-pipe cancellation of blocked long-polls, `requireRootPeer` rejection of non-root socket peers, and live streaming through `TailscaleBusWatcher`.
+- IP validation fixtures additionally verify IPv6 canonicalization, RFC 9637 (`3fff::/20`), RFC 5180 (`2001:2::/48`), and ORCHID/ORCHIDv2 (`2001:10::/28`, `2001:20::/28`) exclusions, malformed MagicDNS SSH fallback, `PingResult.isLocalIP`, and canonical duplicate-IP Taildrop recipient rejection.
+- Route policy verification in `tests/RoutePolicyTests.swift` covers all 625 IPv4 slot combinations plus 500 deterministic randomized multi-step chaos scenarios (6,000 state transitions across physical handoffs, tunnel renumbering, foreign/unusable/duplicate injections, simulated timeouts, and clean teardown), asserting zero safety invariant violations.
+- AppKit menu fixtures in `tests/MenuTests.swift` verify `ExitChoice.prepare` executes fail-fast identity and preference validation plus ping before requesting fresh helper confirmation, rejects local-IP and negative-latency pings and self-IP collisions, accepts canonicalized IPv6 ping replies, cancels egress checks on disconnect, sorts Exit Nodes active/online first, shows capability tooltips, and handles empty Exit Node lists.
+- Helper self-tests (`TrayscaleRouteHelper --self-test`) verify `PF_ROUTE` message filtering (suppressing host/ARP/cloned chatter while waking on route, interface, address, or truncated records), binary `rt_msghdr2` RIB parser truncation and corruption bounds across all byte cut points and malformed headers/netmasks, strict physical IPv6 address and gateway classification, monotonic `observationSequence` reconciliation checks alongside v2.4 wire compatibility, and `fsync`-flushed `atomicWrite` / `O_NOFOLLOW` `fstat` private reads.
+- Live end-to-end checks on arm64 macOS 27.3 (`26C62`) with the live v2.6.0 `Trayscale.app` running in the menu bar, stock root-owned `tailscaled` 1.106.7 (`/var/run/tailscaled.socket`), and the installed v2.5.4 routing helper (`/var/run/trayscale-routing/control.sock`):
+  - **App footprint & lifecycle**: Live v2.6.0 `Trayscale.app` ran with **0 child processes** (vs 2 persistent/cyclic `curl` children in v2.5.4), only 2 native Unix sockets (`watch-ipn-bus` and `files/?waitsec=25`), 0.0% idle CPU, 0 FD leaks across all live routing transitions (`31 -> 30` open FDs), and exited instantaneously on graceful quit.
+  - **Live Exit Node E2E lifecycle** (via v2.6.0 `ExitChoice.prepare`, `ExitClearPlan.prepare`, `RouteHelperClient`, and parallel `checkEgressIP`):
+    - Enable Managed Exit Routing reached `phase=ready` in 300 ms with 0 routes installed.
+    - Selecting remote Exit Node #1 converged in 874 ms (`phase=partial`, 3 managed IPv4 routes, external IPv4 changed, LAN gateway `192.168.0.1` stayed directly reachable, Tailscale global DNS resolver observed, no spurious routing advice).
+    - Hot-switching to remote Exit Node #2 converged in 480 ms with a distinct external IPv4 from both baseline and Exit Node #1.
+    - Clearing the Exit Node (`#21395` recovery) converged in 845 ms (`phase=ready`, 0 managed routes, unscoped `en0` default intact, original baseline external IPv4 restored).
+    - Disabling Managed Exit Routing reached `phase=disabled` in 254 ms with 0 leftover routes and original baseline preferences/connectivity restored.
+  - **LocalAPI & kernel read-only benchmarks**: 100x sequential `status` (p50 0.46 ms) and `prefs` (p50 0.11 ms), 20x5 concurrent mixed LocalAPI calls (100 calls in 4.9 ms, 0 errors, 0 FD leaks), live `waitsec=25` self-pipe cancellation, 10x rapid live `TailscaleBusWatcher` reconnects with `requireRootPeer: true` (stop in 0.002 ms), 4/4 live IPv4 & IPv6 disco pings, parallel `checkEgressIP` (0.52 s, accurately classifying IPv4-mapped IPv6 fallback), 100x live `sysctl(NET_RT_DUMP2)` dumps (p50 0.415 ms), live 1 s `PF_ROUTE` observation (3/3 idle kernel messages filtered out), and 100x warm cached AppKit menu rebuilds (0.347 ms avg).
+- `bash script/test.sh`, `bash install.sh --build-only`, Universal DMG build (`bash script/build_dmg.sh` for `arm64 + x86_64`), read-only DMG mount inspection, `codesign --verify --strict`, `hdiutil verify`, `plutil -lint`, zero-warning Swift 5 compilation, zero-Hangul audit, and `shasum -a 256 -c SHA256SUMS` all passed. Privileged `sudo` helper upgrade to v2.6.0, dual-stack physical IPv6 handoff, and sleep/wake cycles remain to be exercised with administrator privileges.
+
+---
+
 # Trayscale v2.5.4 validation
 
 ## IPv4 selection and recovery

@@ -1,4 +1,4 @@
-# Trayscale 2.5.4
+# Trayscale 2.6.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,13 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 2.6.0
+
+- **Native Unix-socket LocalAPI** — Status, preferences, profiles, ping, Taildrop inbox long-polls, and IPN event streaming now talk directly to `tailscaled` over a bounded native HTTP/1.1 Unix-socket client instead of spawning `tailscale` or `curl` subprocesses. Both the app and the root routing helper authenticate LocalAPI connections with zero-fork latency and instant self-pipe cancellation; the root helper also verifies peer UID 0 via `getpeereid` after connecting.
+- **Exit Node preflight & reliability** — Exit Node selection now checks live peer identity and pings before requesting fresh helper confirmation, preventing a slow ping from expiring or staling the route check, and rejects local-IP ping replies or self-IP collisions. Exit Nodes sort active and online peers first and show IPv4+IPv6 vs IPv4-only capability tooltips.
+- **Routing helper hardening** — Network or tunnel changes during the write-ahead journal write now replan cleanly without clobbering healthy IPv4 status into an error backoff. Write-ahead journals are `fsync`-flushed before atomic rename, private file reads use `O_NOFOLLOW` + `fstat`, `PF_ROUTE` filters out ARP/host-clone chatter, IPv6 gateway/address checks reject loopback/multicast/mapped ranges, and `tailscale down` arms bounded route recovery. [Update the installed helper](docs/managed-exit-routing.md#install-and-enable) to get these changes.
+- **Egress probes, lightweight idle & diagnostics** — Verify Egress IP probes IPv4 and IPv6 in parallel with HTTPS-only restrictions, clear IPv4-mapped fallback reporting, and expanded IANA IPv6 special-purpose exclusions (including RFC 9637 `3fff::/20`). Both the app and dormant helper suspend idle timers/subscriptions during sleep or disabled states, cache menu bar icons and SF Symbols, and add one-click copy buttons to Routing Details and Installation Info.
 
 ## What's new in 2.5.4
 

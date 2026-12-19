@@ -60,14 +60,19 @@ private func diagnosticText(_ text: String, limit: Int = 700) -> String {
 enum TailscaleClientError: LocalizedError {
     case configuration(String)
     case cancelled
+    case timedOut
+    case untrustedPeer
+    case transport(String)
     case commandFailed(CommandResult)
     case httpStatus(Int, String)
     case invalidResponse(String)
 
     var errorDescription: String? {
         switch self {
-        case .configuration(let message), .invalidResponse(let message): return message
+        case .configuration(let message), .invalidResponse(let message), .transport(let message): return message
         case .cancelled: return "Operation cancelled."
+        case .timedOut: return "Request to Tailscale LocalAPI timed out."
+        case .untrustedPeer: return "Tailscale daemon socket did not authenticate as a root-owned process."
         case .commandFailed(let result): return result.failureMessage
         case .httpStatus(let status, let message):
             let detail = diagnosticText(message)
@@ -83,6 +88,12 @@ enum TailscaleClientError: LocalizedError {
 func isCancellationError(_ error: Error) -> Bool {
     if case TailscaleClientError.cancelled = error { return true }
     if case TailscaleClientError.commandFailed(let result) = error { return result.cancelled }
+    return false
+}
+
+func isTimeoutError(_ error: Error) -> Bool {
+    if case TailscaleClientError.timedOut = error { return true }
+    if case TailscaleClientError.commandFailed(let result) = error { return result.isTransientTimeout }
     return false
 }
 
@@ -111,7 +122,7 @@ final class CancellationToken: @unchecked Sendable {
         return cancelled
     }
 
-    fileprivate func register(_ callback: @escaping @Sendable () -> Void) -> UUID {
+    func register(_ callback: @escaping @Sendable () -> Void) -> UUID {
         let identifier = UUID()
         lock.lock()
         let callNow = cancelled
@@ -121,11 +132,96 @@ final class CancellationToken: @unchecked Sendable {
         return identifier
     }
 
-    fileprivate func unregister(_ identifier: UUID) {
+    func unregister(_ identifier: UUID) {
         lock.lock()
         callbacks.removeValue(forKey: identifier)
         lock.unlock()
     }
+
+    // Waits for up to `duration` seconds, returning false immediately if cancelled.
+    @discardableResult
+    func wait(for duration: TimeInterval) -> Bool {
+        if isCancelled { return false }
+        guard duration > 0 else { return !isCancelled }
+        let gate = DispatchSemaphore(value: 0)
+        let reg = register { gate.signal() }
+        defer { unregister(reg) }
+        _ = gate.wait(timeout: .now() + duration)
+        return !isCancelled
+    }
+}
+
+// Lock-protected non-blocking self-pipe for instant poll() wakeup on cancellation.
+// Safe across concurrent cancel() and close() without FD reuse races.
+final class CancelWakePipe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let token: CancellationToken?
+    private var registration: UUID?
+    private var rfd: Int32 = -1
+    private var wfd: Int32 = -1
+
+    var readFD: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return rfd
+    }
+
+    init(cancellation: CancellationToken?) throws {
+        self.token = cancellation
+        guard let cancellation else { return }
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else {
+            throw TailscaleClientError.transport("Failed to create cancellation pipe (\(String(cString: strerror(errno)))).")
+        }
+        for fd in fds {
+            let flags = fcntl(fd, F_GETFL)
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                  flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                _ = closeFD(fds[0]); _ = closeFD(fds[1])
+                throw TailscaleClientError.transport("Failed to configure cancellation pipe.")
+            }
+        }
+        rfd = fds[0]
+        wfd = fds[1]
+        registration = cancellation.register { [weak self] in
+            self?.wake()
+        }
+    }
+
+    private func wake() {
+        lock.lock()
+        let fd = wfd
+        if fd >= 0 {
+            var byte: UInt8 = 1
+            _ = write(fd, &byte, 1)
+        }
+        lock.unlock()
+    }
+
+    func close() {
+        if let token, let reg = registration {
+            token.unregister(reg)
+            registration = nil
+        }
+        lock.lock()
+        let r = rfd
+        let w = wfd
+        rfd = -1
+        wfd = -1
+        lock.unlock()
+        if w >= 0 { _ = closeFD(w) }
+        if r >= 0 { _ = closeFD(r) }
+    }
+
+    deinit { close() }
+}
+
+private func closeFD(_ fd: Int32) -> Int32 {
+    #if canImport(Darwin)
+    return Darwin.close(fd)
+    #else
+    return Glibc.close(fd)
+    #endif
 }
 
 struct CommandResult {
@@ -152,6 +248,9 @@ struct CommandResult {
 }
 
 private final class PipeCollector {
+    // Shared concurrent queue avoids allocating two DispatchQueues + UUIDs per
+    // subprocess. DispatchSource guarantees serial delivery per source.
+    private static let sharedQueue = DispatchQueue(label: "local.trayscale.pipe", qos: .utility, attributes: .concurrent)
     private let handle: FileHandle
     private let limit: Int
     private let streaming: ((Data) -> Void)?
@@ -170,8 +269,7 @@ private final class PipeCollector {
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
             throw TailscaleClientError.invalidResponse("Failed to prepare process output pipe.")
         }
-        let queue = DispatchQueue(label: "local.trayscale.pipe.\(UUID().uuidString)", qos: .utility)
-        let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: Self.sharedQueue)
         source = reader
         reader.setEventHandler { [weak self] in self?.readAvailable() }
         let completion = finished
@@ -415,14 +513,25 @@ final class ProcessExecutor: @unchecked Sendable {
 // MARK: - IP and formatting utilities
 
 enum TailscaleNetworkHelpers {
-    static func isValidIP(_ value: String) -> Bool {
+    static func canonicalIP(_ value: String) -> String? {
         guard !value.isEmpty, value.utf8.count <= 64, !value.utf8.contains(0),
-              value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
+              value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
         var storage = [UInt8](repeating: 0, count: 16)
         let af = value.contains(":") ? AF_INET6 : AF_INET
-        return value.withCString { src in
+        let ok = value.withCString { src in
             storage.withUnsafeMutableBytes { inet_pton(af, src, $0.baseAddress!) == 1 }
         }
+        guard ok else { return nil }
+        var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let formatted = storage.withUnsafeBytes {
+            inet_ntop(af, $0.baseAddress!, &out, socklen_t(out.count))
+        }
+        guard formatted != nil else { return nil }
+        return String(cString: out)
+    }
+
+    static func isValidIP(_ value: String) -> Bool {
+        canonicalIP(value) != nil
     }
 
     static func extractHost(from endpoint: String) -> String? {
@@ -475,10 +584,18 @@ enum TailscaleNetworkHelpers {
             bytes.withUnsafeMutableBytes { inet_pton(AF_INET6, src, $0.baseAddress!) == 1 }
         }
         guard ok else { return false }
-        // Exclude RFC3849 IPv6 documentation prefix (2001:db8::/32).
-        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return false }
         // Only global unicast (2000::/3) is treated as public IPv6.
-        return (bytes[0] & 0xe0) == 0x20
+        guard (bytes[0] & 0xe0) == 0x20 else { return false }
+        // IANA IPv6 Special-Purpose non-globally-reachable allocations inside 2000::/3:
+        // RFC3849 documentation (2001:db8::/32)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return false }
+        // RFC9637 documentation (3fff::/20)
+        if bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0x00 { return false }
+        // RFC5180 benchmarking (2001:2::/48)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x02 && bytes[4] == 0x00 && bytes[5] == 0x00 { return false }
+        // RFC4843 ORCHID (2001:10::/28) and RFC7343 ORCHIDv2 (2001:20::/28)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && ((bytes[3] & 0xf0) == 0x10 || (bytes[3] & 0xf0) == 0x20) { return false }
+        return true
     }
 
     static func formatBytes(_ count: Int64) -> String {
@@ -528,6 +645,7 @@ struct PeerInfo: Decodable {
     let exitNode: Bool?
     let exitNodeOption: Bool?
     let offersIPv4Default: Bool
+    let offersIPv6Default: Bool
     let location: PeerLocation?
     let taildropTarget: Int?
 
@@ -560,8 +678,9 @@ struct PeerInfo: Decodable {
         tags = try values.decodeIfPresent([String].self, forKey: .tags)
         exitNode = try values.decodeIfPresent(Bool.self, forKey: .exitNode)
         exitNodeOption = try values.decodeIfPresent(Bool.self, forKey: .exitNodeOption)
-        offersIPv4Default = exitNodeOption == true
-            && (try? values.decode([String].self, forKey: .allowedIPs))?.contains("0.0.0.0/0") == true
+        let allowed = (try? values.decode([String].self, forKey: .allowedIPs)) ?? []
+        offersIPv4Default = exitNodeOption == true && allowed.contains("0.0.0.0/0")
+        offersIPv6Default = exitNodeOption == true && allowed.contains("::/0")
         location = try values.decodeIfPresent(PeerLocation.self, forKey: .location)
         taildropTarget = try values.decodeIfPresent(Int.self, forKey: .taildropTarget)
     }
@@ -616,10 +735,15 @@ struct PeerInfo: Decodable {
         return !["ios", "android", "tvos", "watchos"].contains(lowered)
     }
     var sshTarget: String? {
-        if let dns = magicDNSName, !dns.hasPrefix("-"), dns.utf8.allSatisfy({
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 46
-        }) {
-            return dns
+        if let dns = magicDNSName, dns.utf8.count <= 253, !dns.hasPrefix("-"), !dns.hasPrefix("."), !dns.hasSuffix(".") {
+            let labels = dns.split(separator: ".", omittingEmptySubsequences: false)
+            let validLabels = !labels.isEmpty && labels.allSatisfy { label in
+                !label.isEmpty && label.utf8.count <= 63 && !label.hasPrefix("-") && !label.hasSuffix("-") &&
+                label.utf8.allSatisfy {
+                    (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
+                }
+            }
+            if validLabels { return dns }
         }
         return primaryAddress
     }
@@ -670,7 +794,10 @@ struct TransferTarget: Equatable {
     }
 
     func matches(_ peer: PeerInfo) -> Bool {
-        guard peer.primaryAddress == address, peerID == peer.id else { return false }
+        guard let peerAddr = peer.primaryAddress,
+              let canonicalPeer = TailscaleNetworkHelpers.canonicalIP(peerAddr),
+              let canonicalTarget = TailscaleNetworkHelpers.canonicalIP(address),
+              canonicalPeer == canonicalTarget, peerID == peer.id else { return false }
         return peerID?.isEmpty == false || name == peer.displayName
     }
 }
@@ -697,10 +824,14 @@ struct TailscaleStatus: Decodable {
     }
 
     func containsRecipient(_ target: TransferTarget) -> Bool {
-        guard backendState == "Running", let owner = selfNode?.userID, owner != 0 else { return false }
-        return peer?.values.contains {
-            $0.userID == owner && target.matches($0) && $0.sendUnavailableReason == nil
-        } == true
+        guard backendState == "Running", let owner = selfNode?.userID, owner != 0,
+              let canonicalTarget = TailscaleNetworkHelpers.canonicalIP(target.address),
+              let peers = peer else { return false }
+        let addressOwners = peers.values.filter { peer in
+            peer.ips?.contains { TailscaleNetworkHelpers.canonicalIP($0) == canonicalTarget } == true
+        }
+        guard addressOwners.count == 1, let candidate = addressOwners.first else { return false }
+        return candidate.userID == owner && target.matches(candidate) && candidate.sendUnavailableReason == nil
     }
 }
 
@@ -770,11 +901,13 @@ struct PingResult: Decodable {
     let endpoint: String?
     let peerRelay: String?
     let derpRegionCode: String?
+    let isLocalIP: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ip = "IP", nodeIP = "NodeIP", nodeName = "NodeName", err = "Err"
         case latencySeconds = "LatencySeconds", endpoint = "Endpoint"
         case peerRelay = "PeerRelay", derpRegionCode = "DERPRegionCode"
+        case isLocalIP = "IsLocalIP"
     }
 
     var formattedSummary: String {
@@ -830,9 +963,10 @@ struct EgressCheckResult {
 
     static func publicAddress(_ body: String, ipv6: Bool) -> String? {
         let value = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.contains(":") == ipv6, TailscaleNetworkHelpers.isValidIP(value),
-              TailscaleNetworkHelpers.isPublicIP(value) else { return nil }
-        return value
+        guard value.contains(":") == ipv6,
+              let canonical = TailscaleNetworkHelpers.canonicalIP(value),
+              TailscaleNetworkHelpers.isPublicIP(canonical) else { return nil }
+        return canonical
     }
 }
 
@@ -875,12 +1009,524 @@ struct ReceiveSummary: Equatable {
     }
 }
 
+// MARK: - Native Unix-socket HTTP/1.1 LocalAPI transport
+
+struct UnixHTTPResponse {
+    let statusCode: Int
+    let body: Data
+}
+
+// Strict RFC 9112 incremental chunked transfer decoder for both buffered and
+// streaming LocalAPI responses. Enforces bounded chunk sizes and line lengths.
+struct HTTPChunkedDecoder {
+    private enum State {
+        case sizeLine
+        case data(Int)
+        case dataCRLF
+        case trailers
+        case finished
+    }
+
+    private let maxBodyBytes: Int?
+    private let maxChunkBytes: Int
+    private var state: State = .sizeLine
+    private var buffer = Data()
+    private var totalBytes = 0
+    private var trailerBytes = 0
+
+    var isFinished: Bool {
+        if case .finished = state { return true }
+        return false
+    }
+
+    init(maxBodyBytes: Int? = nil, maxChunkBytes: Int = 4 * 1_024 * 1_024) {
+        self.maxBodyBytes = maxBodyBytes
+        self.maxChunkBytes = maxBodyBytes.map { min($0, maxChunkBytes) } ?? maxChunkBytes
+    }
+
+    mutating func push(_ input: Data) throws -> Data {
+        if !input.isEmpty { buffer.append(input) }
+        var output = Data()
+        while true {
+            switch state {
+            case .sizeLine:
+                guard let crlf = buffer.range(of: Data([0x0d, 0x0a])) else {
+                    if buffer.count > 128 {
+                        throw TailscaleClientError.invalidResponse("Malformed chunked LocalAPI response (oversized chunk header).")
+                    }
+                    return output
+                }
+                let lineLen = crlf.lowerBound - buffer.startIndex
+                guard lineLen > 0, lineLen <= 128 else {
+                    throw TailscaleClientError.invalidResponse("Malformed chunked LocalAPI response (invalid chunk header).")
+                }
+                let rawLine = String(decoding: buffer[buffer.startIndex..<crlf.lowerBound], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex..<crlf.upperBound)
+                let sizeToken = rawLine.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first
+                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")) } ?? ""
+                guard !sizeToken.isEmpty, sizeToken.utf8.count <= 16,
+                      sizeToken.utf8.allSatisfy({
+                          (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                      }),
+                      let chunkSize = UInt64(sizeToken, radix: 16),
+                      chunkSize <= UInt64(maxChunkBytes) else {
+                    throw TailscaleClientError.invalidResponse("Malformed or oversized chunk in LocalAPI response.")
+                }
+                let count = Int(chunkSize)
+                if let limit = maxBodyBytes, count > limit - totalBytes {
+                    throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
+                }
+                state = count == 0 ? .trailers : .data(count)
+
+            case .data(let remaining):
+                guard !buffer.isEmpty else { return output }
+                let take = min(remaining, buffer.count)
+                let end = buffer.index(buffer.startIndex, offsetBy: take)
+                output.append(buffer[buffer.startIndex..<end])
+                buffer.removeSubrange(buffer.startIndex..<end)
+                totalBytes += take
+                if take == remaining {
+                    state = .dataCRLF
+                } else {
+                    state = .data(remaining - take)
+                    return output
+                }
+
+            case .dataCRLF:
+                guard buffer.count >= 2 else { return output }
+                let first = buffer[buffer.startIndex]
+                let second = buffer[buffer.index(after: buffer.startIndex)]
+                guard first == 0x0d && second == 0x0a else {
+                    throw TailscaleClientError.invalidResponse("Malformed chunked LocalAPI response (missing chunk terminator).")
+                }
+                buffer.removeFirst(2)
+                if buffer.isEmpty { buffer = Data() }
+                state = .sizeLine
+
+            case .trailers:
+                guard let crlf = buffer.range(of: Data([0x0d, 0x0a])) else {
+                    if trailerBytes + buffer.count > 16_384 {
+                        throw TailscaleClientError.invalidResponse("Oversized chunked trailers in LocalAPI response.")
+                    }
+                    return output
+                }
+                let lineLen = crlf.lowerBound - buffer.startIndex
+                trailerBytes += lineLen + 2
+                guard trailerBytes <= 16_384 else {
+                    throw TailscaleClientError.invalidResponse("Oversized chunked trailers in LocalAPI response.")
+                }
+                buffer.removeSubrange(buffer.startIndex..<crlf.upperBound)
+                if lineLen == 0 {
+                    state = .finished
+                }
+
+            case .finished:
+                guard buffer.isEmpty else {
+                    throw TailscaleClientError.invalidResponse("Unexpected trailing data after chunked LocalAPI response.")
+                }
+                return output
+            }
+        }
+    }
+}
+
+enum UnixHTTPClient {
+    private static let maximumHeaderBytes = 32_768
+
+    static func request(socketPath: String, method: String = "GET", path: String,
+                        host: String = "local-tailscaled.sock", timeout: TimeInterval,
+                        maxBodyBytes: Int = 8 * 1_024 * 1_024, requireRootPeer: Bool = false,
+                        cancellation: CancellationToken? = nil) throws -> UnixHTTPResponse {
+        guard validRequestTarget(method: method, path: path, host: host) else {
+            throw TailscaleClientError.invalidResponse("Invalid LocalAPI request parameters.")
+        }
+        if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+        let boundedTimeout = max(0.05, timeout)
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(boundedTimeout * 1_000_000_000)
+        let wakePipe = try CancelWakePipe(cancellation: cancellation)
+        defer { wakePipe.close() }
+        if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+
+        let fd = try openConnectedSocket(path: socketPath, deadline: deadline,
+                                         requireRootPeer: requireRootPeer,
+                                         cancelFD: wakePipe.readFD, cancellation: cancellation)
+        defer { _ = closeFD(fd) }
+
+        let requestText = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: Trayscale\r\nConnection: close\r\n\r\n"
+        try writeAll(Data(requestText.utf8), to: fd, deadline: deadline,
+                     cancelFD: wakePipe.readFD, cancellation: cancellation)
+
+        var pending = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        var statusCode: Int?
+        var isChunked = false
+        var contentLength: Int?
+
+        while statusCode == nil {
+            let count = try readChunk(from: fd, into: &buffer, deadline: deadline,
+                                      cancelFD: wakePipe.readFD, cancellation: cancellation)
+            guard count > 0 else {
+                throw TailscaleClientError.invalidResponse("Tailscale LocalAPI closed the connection before sending headers.")
+            }
+            pending.append(contentsOf: buffer.prefix(count))
+            while statusCode == nil {
+                let delimiter = pending.range(of: Data([0x0d, 0x0a, 0x0d, 0x0a]))
+                    ?? pending.range(of: Data([0x0a, 0x0a]))
+                guard let end = delimiter else {
+                    if pending.count > maximumHeaderBytes {
+                        throw TailscaleClientError.invalidResponse("LocalAPI response headers are too large.")
+                    }
+                    break
+                }
+                guard end.upperBound - pending.startIndex <= maximumHeaderBytes else {
+                    throw TailscaleClientError.invalidResponse("LocalAPI response headers are too large.")
+                }
+                let headerText = String(decoding: pending[pending.startIndex..<end.lowerBound], as: UTF8.self)
+                pending.removeSubrange(pending.startIndex..<end.upperBound)
+                let parsed = try parseResponseHeaders(headerText, maxBodyBytes: maxBodyBytes)
+                if (100..<200).contains(parsed.statusCode) { continue }
+                statusCode = parsed.statusCode
+                isChunked = parsed.isChunked
+                contentLength = parsed.contentLength
+            }
+        }
+
+        let code = statusCode!
+        if code == 204 || code == 304 || method == "HEAD" {
+            return UnixHTTPResponse(statusCode: code, body: Data())
+        }
+
+        if isChunked {
+            var decoder = HTTPChunkedDecoder(maxBodyBytes: maxBodyBytes)
+            var body = try decoder.push(pending)
+            pending.removeAll(keepingCapacity: false)
+            while !decoder.isFinished {
+                let count = try readChunk(from: fd, into: &buffer, deadline: deadline,
+                                          cancelFD: wakePipe.readFD, cancellation: cancellation)
+                guard count > 0 else {
+                    throw TailscaleClientError.invalidResponse("Truncated chunked LocalAPI response.")
+                }
+                body.append(try decoder.push(Data(buffer.prefix(count))))
+            }
+            return UnixHTTPResponse(statusCode: code, body: body)
+        }
+
+        if let expected = contentLength {
+            var body = Data()
+            body.reserveCapacity(min(expected, 65_536))
+            if !pending.isEmpty {
+                guard pending.count <= expected else {
+                    throw TailscaleClientError.invalidResponse("LocalAPI response exceeded declared Content-Length.")
+                }
+                body.append(pending)
+                pending.removeAll(keepingCapacity: false)
+            }
+            while body.count < expected {
+                let count = try readChunk(from: fd, into: &buffer, deadline: deadline,
+                                          cancelFD: wakePipe.readFD, cancellation: cancellation)
+                guard count > 0 else {
+                    throw TailscaleClientError.invalidResponse("Truncated LocalAPI response.")
+                }
+                let remaining = expected - body.count
+                guard count <= remaining else {
+                    throw TailscaleClientError.invalidResponse("LocalAPI response exceeded declared Content-Length.")
+                }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+            return UnixHTTPResponse(statusCode: code, body: body)
+        }
+
+        var body = Data()
+        if !pending.isEmpty {
+            guard pending.count <= maxBodyBytes else {
+                throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
+            }
+            body.append(pending)
+            pending.removeAll(keepingCapacity: false)
+        }
+        while true {
+            let count = try readChunk(from: fd, into: &buffer, deadline: deadline,
+                                      cancelFD: wakePipe.readFD, cancellation: cancellation)
+            if count == 0 { return UnixHTTPResponse(statusCode: code, body: body) }
+            guard body.count + count <= maxBodyBytes else {
+                throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
+            }
+            body.append(contentsOf: buffer.prefix(count))
+        }
+    }
+
+    static func stream(socketPath: String, path: String, host: String = "local-tailscaled.sock",
+                       handshakeTimeout: TimeInterval = 8, requireRootPeer: Bool = false,
+                       cancellation: CancellationToken?,
+                       onChunk: (Data) -> Void, handshakeComplete: () -> Bool) throws {
+        guard validRequestTarget(method: "GET", path: path, host: host) else {
+            throw TailscaleClientError.invalidResponse("Invalid LocalAPI stream parameters.")
+        }
+        if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+        let handshakeDeadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0.1, handshakeTimeout) * 1_000_000_000)
+        let wakePipe = try CancelWakePipe(cancellation: cancellation)
+        defer { wakePipe.close() }
+        if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+
+        let fd = try openConnectedSocket(path: socketPath, deadline: handshakeDeadline,
+                                         requireRootPeer: requireRootPeer,
+                                         cancelFD: wakePipe.readFD, cancellation: cancellation)
+        defer { _ = closeFD(fd) }
+
+        let requestText = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: Trayscale\r\nConnection: close\r\n\r\n"
+        try writeAll(Data(requestText.utf8), to: fd, deadline: handshakeDeadline,
+                     cancelFD: wakePipe.readFD, cancellation: cancellation)
+
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+            let deadline: UInt64? = handshakeComplete() ? nil : handshakeDeadline
+            let count = try readChunk(from: fd, into: &buffer, deadline: deadline,
+                                      cancelFD: wakePipe.readFD, cancellation: cancellation)
+            if count == 0 { return }
+            onChunk(Data(buffer.prefix(count)))
+            if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+        }
+    }
+
+    fileprivate struct ParsedHeaders {
+        let statusCode: Int
+        let isChunked: Bool
+        let contentLength: Int?
+    }
+
+    fileprivate static func parseResponseHeaders(_ header: String, maxBodyBytes: Int?) throws -> ParsedHeaders {
+        // Normalize CRLF to LF before splitting: in Swift, "\r\n" is a single
+        // Character grapheme cluster and does not equal "\r" or "\n".
+        let lines = header.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        guard let statusLine = lines.first else {
+            throw TailscaleClientError.invalidResponse("Failed to parse LocalAPI response headers.")
+        }
+        let words = statusLine.split(separator: " ")
+        guard words.count >= 2, words[0].hasPrefix("HTTP/"), let code = Int(words[1]),
+              (100...599).contains(code) else {
+            throw TailscaleClientError.invalidResponse("Failed to parse LocalAPI response headers.")
+        }
+        var isChunked = false
+        var sawTransferEncoding = false
+        var contentLength: Int?
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            if name == "transfer-encoding" {
+                guard !sawTransferEncoding else {
+                    throw TailscaleClientError.invalidResponse("Duplicate Transfer-Encoding header in LocalAPI response.")
+                }
+                sawTransferEncoding = true
+                let tokens = value.split(separator: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased() }.filter { !$0.isEmpty }
+                guard tokens == ["chunked"] else {
+                    throw TailscaleClientError.invalidResponse("Unsupported Transfer-Encoding in LocalAPI response.")
+                }
+                isChunked = true
+            } else if name == "content-length" {
+                guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let parsed = Int(value), parsed >= 0 else {
+                    throw TailscaleClientError.invalidResponse("Invalid Content-Length in LocalAPI response.")
+                }
+                if let existing = contentLength, existing != parsed {
+                    throw TailscaleClientError.invalidResponse("Conflicting Content-Length headers in LocalAPI response.")
+                }
+                if let limit = maxBodyBytes, parsed > limit {
+                    throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
+                }
+                contentLength = parsed
+            }
+        }
+        if sawTransferEncoding && contentLength != nil {
+            throw TailscaleClientError.invalidResponse("Ambiguous LocalAPI response framing.")
+        }
+        return ParsedHeaders(statusCode: code, isChunked: isChunked, contentLength: contentLength)
+    }
+
+    private static func validRequestTarget(method: String, path: String, host: String) -> Bool {
+        let forbidden = CharacterSet.controlCharacters.union(.whitespacesAndNewlines)
+        return !method.isEmpty && !host.isEmpty && path.hasPrefix("/")
+            && method.rangeOfCharacter(from: forbidden) == nil
+            && path.rangeOfCharacter(from: forbidden) == nil
+            && host.rangeOfCharacter(from: forbidden) == nil
+    }
+
+    private static func openConnectedSocket(path: String, deadline: UInt64, requireRootPeer: Bool,
+                                            cancelFD: Int32, cancellation: CancellationToken?) throws -> Int32 {
+        #if canImport(Darwin)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #else
+        let fd = Glibc.socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        #endif
+        guard fd >= 0 else {
+            throw TailscaleClientError.transport("Failed to create LocalAPI socket (\(String(cString: strerror(errno)))).")
+        }
+        do {
+            let flags = fcntl(fd, F_GETFL)
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                  flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                throw TailscaleClientError.transport("Failed to configure LocalAPI socket.")
+            }
+            #if canImport(Darwin)
+            var noSignal: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
+                             socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                throw TailscaleClientError.transport("Failed to configure LocalAPI socket.")
+            }
+            #endif
+
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            #if canImport(Darwin)
+            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            #endif
+            let pathBytes = Array(path.utf8CString)
+            guard path.hasPrefix("/"), !path.contains("\0"),
+                  pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+                throw TailscaleClientError.configuration("Tailscale socket must be an absolute path shorter than 104 bytes.")
+            }
+            withUnsafeMutableBytes(of: &address.sun_path) { destination in
+                pathBytes.withUnsafeBufferPointer { source in
+                    destination.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: pathBytes.count)
+                }
+            }
+            let rc = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    #if canImport(Darwin)
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    #else
+                    Glibc.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    #endif
+                }
+            }
+            if rc != 0 {
+                let err = errno
+                guard err == EINPROGRESS else {
+                    throw TailscaleClientError.transport("Unable to connect to Tailscale daemon (\(String(cString: strerror(err)))).")
+                }
+                try pollWait(fd, events: Int16(POLLOUT), deadline: deadline,
+                             cancelFD: cancelFD, cancellation: cancellation)
+                var socketError: Int32 = 0
+                var errorLength = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLength) == 0 else {
+                    throw TailscaleClientError.transport("Failed to verify Tailscale daemon connection (\(String(cString: strerror(errno)))).")
+                }
+                guard socketError == 0 else {
+                    throw TailscaleClientError.transport("Unable to connect to Tailscale daemon (\(String(cString: strerror(socketError)))).")
+                }
+            }
+
+            if requireRootPeer {
+                #if canImport(Darwin)
+                var peerUID: uid_t = uid_t.max
+                var peerGID: gid_t = gid_t.max
+                guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == 0 else {
+                    throw TailscaleClientError.untrustedPeer
+                }
+                #else
+                var cred = ucred()
+                var credLen = socklen_t(MemoryLayout<ucred>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) == 0, cred.uid == 0 else {
+                    throw TailscaleClientError.untrustedPeer
+                }
+                #endif
+            }
+            return fd
+        } catch {
+            _ = closeFD(fd)
+            throw error
+        }
+    }
+
+    private static func writeAll(_ payload: Data, to fd: Int32, deadline: UInt64,
+                                 cancelFD: Int32, cancellation: CancellationToken?) throws {
+        var offset = 0
+        #if canImport(Darwin)
+        let sendFlags: Int32 = 0
+        #else
+        let sendFlags = Int32(MSG_NOSIGNAL)
+        #endif
+        while offset < payload.count {
+            try pollWait(fd, events: Int16(POLLOUT), deadline: deadline,
+                         cancelFD: cancelFD, cancellation: cancellation)
+            let written = payload.withUnsafeBytes { bytes -> Int in
+                #if canImport(Darwin)
+                return Darwin.send(fd, bytes.baseAddress!.advanced(by: offset), payload.count - offset, sendFlags)
+                #else
+                return Glibc.send(fd, bytes.baseAddress!.advanced(by: offset), payload.count - offset, sendFlags)
+                #endif
+            }
+            if written > 0 { offset += written; continue }
+            if written < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+            let code = written == 0 ? EPIPE : errno
+            throw TailscaleClientError.transport("Failed to write to Tailscale LocalAPI (\(String(cString: strerror(code)))).")
+        }
+    }
+
+    private static func readChunk(from fd: Int32, into buffer: inout [UInt8], deadline: UInt64?,
+                                  cancelFD: Int32, cancellation: CancellationToken?) throws -> Int {
+        while true {
+            try pollWait(fd, events: Int16(POLLIN), deadline: deadline,
+                         cancelFD: cancelFD, cancellation: cancellation)
+            let count = buffer.withUnsafeMutableBytes { bytes -> Int in
+                #if canImport(Darwin)
+                return Darwin.recv(fd, bytes.baseAddress!, bytes.count, 0)
+                #else
+                return Glibc.recv(fd, bytes.baseAddress!, bytes.count, 0)
+                #endif
+            }
+            if count >= 0 { return count }
+            if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            throw TailscaleClientError.transport("Failed to read from Tailscale LocalAPI (\(String(cString: strerror(errno)))).")
+        }
+    }
+
+    private static func pollWait(_ descriptor: Int32, events: Int16, deadline: UInt64?,
+                                 cancelFD: Int32, cancellation: CancellationToken?) throws {
+        while true {
+            if cancellation?.isCancelled == true { throw TailscaleClientError.cancelled }
+            let milliseconds: Int32
+            if let deadline {
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now < deadline else { throw TailscaleClientError.timedOut }
+                milliseconds = Int32(min(UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000))
+            } else {
+                milliseconds = -1
+            }
+            var fds = [pollfd(fd: descriptor, events: events, revents: 0)]
+            if cancelFD >= 0 {
+                fds.append(pollfd(fd: cancelFD, events: Int16(POLLIN), revents: 0))
+            }
+            let result = fds.withUnsafeMutableBufferPointer { buf -> Int32 in
+                #if canImport(Darwin)
+                return Darwin.poll(buf.baseAddress, nfds_t(buf.count), milliseconds)
+                #else
+                return Glibc.poll(buf.baseAddress, nfds_t(buf.count), milliseconds)
+                #endif
+            }
+            if result < 0 && errno == EINTR { continue }
+            if result == 0 { throw TailscaleClientError.timedOut }
+            guard result > 0 else {
+                throw TailscaleClientError.transport("LocalAPI poll failed (\(String(cString: strerror(errno)))).")
+            }
+            if fds.count > 1 && fds[1].revents != 0 {
+                throw TailscaleClientError.cancelled
+            }
+            if fds[0].revents & Int16(POLLNVAL) != 0 {
+                throw TailscaleClientError.transport("LocalAPI socket descriptor became invalid.")
+            }
+            if fds[0].revents & (events | Int16(POLLHUP) | Int16(POLLERR)) != 0 { return }
+        }
+    }
+}
+
 // MARK: - CLI and Unix-socket LocalAPI
 
 final class TailscaleClient: Sendable {
     let configuration: RuntimeConfiguration
     private let executor: ProcessExecutor
-    private let statusMarker = "\n__TRAYSCALE_HTTP_STATUS__:"
 
     init(configuration: RuntimeConfiguration, executor: ProcessExecutor = .shared) {
         self.configuration = configuration
@@ -895,13 +1541,8 @@ final class TailscaleClient: Sendable {
     }
 
     func status(cancellation: CancellationToken? = nil) throws -> TailscaleStatus {
-        let result = runCLI(["status", "--json"], timeout: 8, cancellation: cancellation)
-        if result.cancelled { throw TailscaleClientError.cancelled }
-        guard result.succeeded else { throw TailscaleClientError.commandFailed(result) }
-        guard !result.outputTruncated else {
-            throw TailscaleClientError.invalidResponse("Tailscale status response exceeded the output size limit.")
-        }
-        return try decode(TailscaleStatus.self, from: Data(result.stdout.utf8), label: "status")
+        let data = try request(path: "/localapi/v0/status", timeout: 8, cancellation: cancellation)
+        return try decode(TailscaleStatus.self, from: data, label: "status")
     }
 
     func preferences(cancellation: CancellationToken? = nil) throws -> DaemonPreferences {
@@ -912,7 +1553,7 @@ final class TailscaleClient: Sendable {
     func waitingFiles(waitSeconds: Int = 0, cancellation: CancellationToken? = nil) throws -> [WaitingFile] {
         let wait = max(0, min(waitSeconds, 60))
         // Give tailscaled generous headroom past waitsec (especially across brief
-        // macOS wake/rebind stalls) so curl does not prematurely hit exit code 28.
+        // macOS wake/rebind stalls) so long-polls do not prematurely time out.
         let headroom = wait > 0 ? 15 : 8
         let data = try request(path: "/localapi/v0/files/?waitsec=\(wait)",
                                timeout: TimeInterval(wait + headroom), cancellation: cancellation)
@@ -920,73 +1561,81 @@ final class TailscaleClient: Sendable {
     }
 
     func ping(ip: String, timeout: TimeInterval = 8, cancellation: CancellationToken? = nil) throws -> PingResult {
-        guard TailscaleNetworkHelpers.isValidIP(ip) else {
+        guard let canonical = TailscaleNetworkHelpers.canonicalIP(ip) else {
             throw TailscaleClientError.invalidResponse("Invalid Tailscale peer IP address for ping.")
         }
-        let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ip
+        let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF.")
+        let encoded = canonical.addingPercentEncoding(withAllowedCharacters: allowed) ?? canonical
         let data = try request(path: "/localapi/v0/ping?ip=\(encoded)&type=disco",
                                method: "POST", timeout: timeout, cancellation: cancellation)
         return try decode(PingResult.self, from: data, label: "ping")
     }
 
-    func profiles() throws -> [TailscaleProfile] {
-        let data = try request(path: "/localapi/v0/profiles/", timeout: 5, cancellation: nil)
+    func profiles(cancellation: CancellationToken? = nil) throws -> [TailscaleProfile] {
+        let data = try request(path: "/localapi/v0/profiles/", timeout: 5, cancellation: cancellation)
         return try decode(Optional<[TailscaleProfile]>.self, from: data, label: "profiles") ?? []
     }
 
-    func currentProfile() throws -> TailscaleProfile? {
-        let data = try request(path: "/localapi/v0/profiles/current", timeout: 5, cancellation: nil)
+    func currentProfile(cancellation: CancellationToken? = nil) throws -> TailscaleProfile? {
+        let data = try request(path: "/localapi/v0/profiles/current", timeout: 5, cancellation: cancellation)
         return try decode(Optional<TailscaleProfile>.self, from: data, label: "current profile")
     }
 
     // Explicitly on-demand only; never invoked automatically in the background.
+    // Probes IPv4 and IPv6 concurrently to halve worst-case latency on IPv4-only links.
     func checkEgressIP(cancellation: CancellationToken? = nil) -> EgressCheckResult {
         func probe(flag: String, url: String) -> (String?, String?) {
             let result = executor.run(executable: "/usr/bin/curl", arguments: [
-                "--disable", "--silent", "--show-error", "--fail", "--max-time", "6", flag, url
+                "--disable", "--silent", "--show-error", "--fail",
+                "--proto", "=https", "--proto-redir", "=https",
+                "--connect-timeout", "4", "--max-time", "6", "--max-filesize", "256",
+                flag, url
             ], timeout: 8, cancellation: cancellation)
             if result.cancelled { return (nil, "Cancelled") }
             guard result.succeeded else { return (nil, result.failureMessage) }
-            guard !result.outputTruncated,
-                  let ip = EgressCheckResult.publicAddress(result.stdout, ipv6: flag == "-6") else {
-                return (nil, "No valid public IP in response")
+            guard !result.outputTruncated else { return (nil, "No valid public IP in response") }
+            let wantIPv6 = (flag == "-6")
+            if let ip = EgressCheckResult.publicAddress(result.stdout, ipv6: wantIPv6) {
+                return (ip, nil)
             }
-            return (ip, nil)
+            // On IPv4-only macOS links, getaddrinfo can synthesize ::ffff:<IPv4>
+            // for dual-stack probe hosts, causing curl -6 to return an IPv4 address.
+            if wantIPv6, EgressCheckResult.publicAddress(result.stdout, ipv6: false) != nil {
+                return (nil, "IPv6 unavailable (reached via IPv4)")
+            }
+            return (nil, "No valid public IP in response")
         }
-        let (v4, v4Err) = probe(flag: "-4", url: "https://api.ipify.org")
-        let (v6, v6Err) = probe(flag: "-6", url: "https://api64.ipify.org")
-        return EgressCheckResult(ipv4: v4, ipv6: v6, ipv4Error: v4Err, ipv6Error: v6Err)
-    }
-
-    fileprivate func curlArguments() -> [String] {
-        // --disable MUST be first, so user curlrc cannot change routing, output,
-        // authentication, or execution. Never route local requests via a proxy.
-        ["--disable", "--noproxy", "*", "--silent", "--show-error", "--http1.1",
-         "--unix-socket", configuration.socketPath, "--connect-timeout", "5"]
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var v4Result: (String?, String?) = (nil, "Cancelled")
+        var v6Result: (String?, String?) = (nil, "Cancelled")
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = probe(flag: "-4", url: "https://api.ipify.org")
+            lock.lock(); v4Result = outcome; lock.unlock()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = probe(flag: "-6", url: "https://api64.ipify.org")
+            lock.lock(); v6Result = outcome; lock.unlock()
+            group.leave()
+        }
+        group.wait()
+        return EgressCheckResult(ipv4: v4Result.0, ipv6: v6Result.0,
+                                 ipv4Error: v4Result.1, ipv6Error: v6Result.1)
     }
 
     private func request(path: String, method: String = "GET", timeout: TimeInterval,
                          cancellation: CancellationToken?) throws -> Data {
-        var extra: [String] = []
-        if method != "GET" { extra += ["-X", method] }
-        let result = executor.run(executable: "/usr/bin/curl", arguments: curlArguments() + extra + [
-            "--max-time", String(timeout), "--write-out", statusMarker + "%{http_code}\n",
-            "http://local-tailscaled.sock" + path
-        ], timeout: timeout + 2, cancellation: cancellation)
-        if result.cancelled { throw TailscaleClientError.cancelled }
-        guard result.succeeded else { throw TailscaleClientError.commandFailed(result) }
-        guard !result.outputTruncated else {
-            throw TailscaleClientError.invalidResponse("Tailscale LocalAPI response exceeded the output size limit.")
+        let response = try UnixHTTPClient.request(socketPath: configuration.socketPath,
+                                                  method: method, path: path,
+                                                  timeout: timeout, cancellation: cancellation)
+        guard response.statusCode == 200 else {
+            let text = String(decoding: response.body.prefix(4_096), as: UTF8.self)
+            throw TailscaleClientError.httpStatus(response.statusCode, Self.httpErrorBody(text))
         }
-        guard let marker = result.stdout.range(of: statusMarker, options: .backwards),
-              let status = Int(result.stdout[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw TailscaleClientError.invalidResponse("Failed to determine HTTP status from Tailscale LocalAPI.")
-        }
-        let body = String(result.stdout[..<marker.lowerBound])
-        guard status == 200 else {
-            throw TailscaleClientError.httpStatus(status, Self.httpErrorBody(body))
-        }
-        return Data(body.utf8)
+        return response.body
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from data: Data, label: String) throws -> T {
@@ -1013,7 +1662,7 @@ final class TailscaleClient: Sendable {
     }
 }
 
-// MARK: - Bounded NDJSON bus streaming through curl
+// MARK: - Bounded NDJSON bus streaming over native Unix-socket HTTP/1.1
 
 // Internal so the stream boundary can be exercised without a real daemon.
 final class BusStreamDecoder {
@@ -1021,8 +1670,10 @@ final class BusStreamDecoder {
     private let cancellation: CancellationToken
     private let eventHandler: (IpnNotify) -> Void
     private var pending = Data()
+    private var lineBuffer = Data()
     private var errorBody = Data()
     private var status: Int?
+    private var chunkedDecoder: HTTPChunkedDecoder?
     private var error: String?
     private var eventCount = 0
     private let maximumLine = 1_048_576
@@ -1032,6 +1683,12 @@ final class BusStreamDecoder {
     init(cancellation: CancellationToken, eventHandler: @escaping (IpnNotify) -> Void) {
         self.cancellation = cancellation
         self.eventHandler = eventHandler
+    }
+
+    var hasHandshake: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return status != nil || error != nil
     }
 
     func consume(_ chunk: Data) {
@@ -1049,8 +1706,8 @@ final class BusStreamDecoder {
             errorBody.append(chunk.prefix(max(0, 2_048 - errorBody.count)))
             return []
         }
-        pending.append(chunk)
         if status == nil {
+            pending.append(chunk)
             while status == nil {
                 let delimiter = pending.range(of: Data("\r\n\r\n".utf8))
                     ?? pending.range(of: Data("\n\n".utf8))
@@ -1062,33 +1719,66 @@ final class BusStreamDecoder {
                     error = "LocalAPI response headers are too large."
                     return []
                 }
-                let header = String(decoding: pending[..<end.lowerBound], as: UTF8.self)
+                let header = String(decoding: pending[pending.startIndex..<end.lowerBound], as: UTF8.self)
                 pending.removeSubrange(pending.startIndex..<end.upperBound)
-                let firstLine = header.components(separatedBy: .newlines).first ?? ""
-                let words = firstLine.split(separator: " ")
-                guard words.count >= 2, words[0].hasPrefix("HTTP/"), let code = Int(words[1]) else {
-                    error = "Failed to parse LocalAPI response headers."
+                do {
+                    let parsed = try UnixHTTPClient.parseResponseHeaders(header, maxBodyBytes: nil)
+                    if (100..<200).contains(parsed.statusCode) { continue }
+                    status = parsed.statusCode
+                    if parsed.isChunked {
+                        chunkedDecoder = HTTPChunkedDecoder(maxBodyBytes: nil, maxChunkBytes: maximumLine * 2)
+                    }
+                } catch {
+                    self.error = error.localizedDescription
                     return []
                 }
-                if (100..<200).contains(code) { continue }
-                status = code
             }
             if status != 200 {
-                errorBody.append(pending.prefix(2_048))
+                if var decoder = chunkedDecoder {
+                    if let decoded = try? decoder.push(pending) {
+                        errorBody.append(decoded.prefix(2_048))
+                    } else {
+                        errorBody.append(pending.prefix(2_048))
+                    }
+                    chunkedDecoder = decoder
+                } else {
+                    errorBody.append(pending.prefix(2_048))
+                }
                 pending.removeAll(keepingCapacity: false)
                 return []
+            }
+            let initialBody = pending
+            pending.removeAll(keepingCapacity: false)
+            return appendBodyLocked(initialBody)
+        }
+        return appendBodyLocked(chunk)
+    }
+
+    private func appendBodyLocked(_ rawBody: Data) -> [IpnNotify] {
+        if !rawBody.isEmpty {
+            if var decoder = chunkedDecoder {
+                do {
+                    let decoded = try decoder.push(rawBody)
+                    chunkedDecoder = decoder
+                    lineBuffer.append(decoded)
+                } catch {
+                    self.error = error.localizedDescription
+                    return []
+                }
+            } else {
+                lineBuffer.append(rawBody)
             }
         }
         var events: [IpnNotify] = []
         // Search only newly arrived bytes. Avoid copying the entire unread tail
         // for every event in a batch or rescanning a fragmented large event.
-        while let newline = pending.dropFirst(scannedLineBytes).firstIndex(of: 10) {
-            if newline - pending.startIndex > maximumLine {
+        while let newline = lineBuffer.dropFirst(scannedLineBytes).firstIndex(of: 10) {
+            if newline - lineBuffer.startIndex > maximumLine {
                 error = "LocalAPI event exceeded the size limit."
                 return events
             }
-            let line = pending[..<newline]
-            pending.removeFirst(newline - pending.startIndex + 1)
+            let line = lineBuffer[lineBuffer.startIndex..<newline]
+            lineBuffer.removeFirst(newline - lineBuffer.startIndex + 1)
             scannedLineBytes = 0
             if line.allSatisfy({ $0 == 13 || $0 == 32 || $0 == 9 }) { continue }
             do {
@@ -1099,8 +1789,13 @@ final class BusStreamDecoder {
                 return events
             }
         }
-        scannedLineBytes = pending.count
-        if pending.count > maximumLine {
+        if lineBuffer.isEmpty {
+            lineBuffer = Data()
+            scannedLineBytes = 0
+        } else {
+            scannedLineBytes = lineBuffer.count
+        }
+        if lineBuffer.count > maximumLine {
             error = "Incomplete LocalAPI event exceeded the size limit."
         }
         return events
@@ -1127,7 +1822,7 @@ final class BusStreamDecoder {
 
 final class TailscaleBusWatcher {
     private let client: TailscaleClient
-    private let executor: ProcessExecutor
+    private let requireRootPeer: Bool
     private let beforeConnection: (() throws -> Void)?
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "local.trayscale.bus", qos: .utility)
@@ -1140,9 +1835,11 @@ final class TailscaleBusWatcher {
     private var errorCallback: ((String) -> Void)?
 
     init(client: TailscaleClient, executor: ProcessExecutor = .shared,
+         requireRootPeer: Bool = false,
          beforeConnection: (() throws -> Void)? = nil) {
+        _ = executor
         self.client = client
-        self.executor = executor
+        self.requireRootPeer = requireRootPeer
         self.beforeConnection = beforeConnection
     }
 
@@ -1235,26 +1932,32 @@ final class TailscaleBusWatcher {
             let decoder = BusStreamDecoder(cancellation: currentToken) { [weak self] event in
                 self?.callbacks(for: currentGeneration)?.0?(event)
             }
-            let handshake = DispatchWorkItem { decoder.expireHandshake() }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8, execute: handshake)
             // 2 = InitialState, 4 = InitialPrefs, 16 = NoPrivateKeys (retained
             // for older daemon versions; modern daemons redact automatically).
-            let arguments = client.curlArguments() + [
-                "--include", "--no-buffer",
-                "http://local-tailscaled.sock/localapi/v0/watch-ipn-bus?mask=22"
-            ]
-            let result = executor.run(executable: "/usr/bin/curl", arguments: arguments,
-                                                     timeout: nil, cancellation: currentToken,
-                                                     stdoutChunk: { decoder.consume($0) })
-            handshake.cancel()
+            var streamError: String?
+            do {
+                try UnixHTTPClient.stream(
+                    socketPath: client.configuration.socketPath,
+                    path: "/localapi/v0/watch-ipn-bus?mask=22",
+                    handshakeTimeout: 8,
+                    requireRootPeer: requireRootPeer,
+                    cancellation: currentToken,
+                    onChunk: { decoder.consume($0) },
+                    handshakeComplete: { decoder.hasHandshake }
+                )
+            } catch TailscaleClientError.timedOut {
+                decoder.expireHandshake()
+            } catch TailscaleClientError.cancelled {
+                // Cancelled explicitly or by decoder error.
+            } catch {
+                streamError = error.localizedDescription
+            }
             guard let callbacks = callbacks(for: currentGeneration) else {
                 backoff = 1
                 continue
             }
             let outcome = decoder.outcome()
-            let message = outcome.error ?? (result.succeeded
-                ? "Tailscale status stream closed. Reconnecting."
-                : result.failureMessage)
+            let message = outcome.error ?? streamError ?? "Tailscale status stream closed. Reconnecting."
             callbacks.1?(message)
             if outcome.sawEvents { backoff = 1 }
             _ = wake.wait(timeout: .now() + backoff)
