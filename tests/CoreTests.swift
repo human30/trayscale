@@ -171,6 +171,59 @@ struct CoreTests {
         expect(smuggleToken.isCancelled && smuggleStream.outcome().error != nil,
                "ambiguous Transfer-Encoding + Content-Length framing is rejected")
 
+        let dupTEToken = CancellationToken()
+        let dupTEStream = BusStreamDecoder(cancellation: dupTEToken) { _ in failures += 1 }
+        dupTEStream.consume(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+        expect(dupTEToken.isCancelled && dupTEStream.outcome().error != nil,
+               "duplicate Transfer-Encoding header is rejected")
+
+        // Deterministic randomized HTTP/1.1 chunked + NDJSON fragmentation fuzz test (200 trials).
+        var rngState: UInt64 = 0x1234_5678_9abc_def0
+        func nextRand(_ bound: Int) -> Int {
+            rngState &+= 0x9e3779b97f4a7c15
+            var z = rngState
+            z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+            z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+            return Int((z ^ (z >> 31)) % UInt64(bound))
+        }
+        var fuzzFailures = 0
+        for trial in 0..<200 {
+            let count = 1 + nextRand(6)
+            var expectedStates: [Int] = []
+            var body = Data()
+            for i in 0..<count {
+                let s = (trial + i) % 8
+                expectedStates.append(s)
+                body.append(Data("{\"State\":\(s)}\n".utf8))
+            }
+            var wire = Data()
+            if nextRand(3) == 0 { wire.append(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
+            wire.append(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+            var idx = 0
+            while idx < body.count {
+                let piece = min(body.count - idx, 1 + nextRand(19))
+                let ext = nextRand(4) == 0 ? ";ext=\(idx)" : ""
+                wire.append(Data("\(String(piece, radix: 16))\(ext)\r\n".utf8))
+                wire.append(body[idx..<(idx + piece)])
+                wire.append(Data("\r\n".utf8))
+                idx += piece
+            }
+            wire.append(Data("0\r\n\r\n".utf8))
+            var decoded: [Int] = []
+            let tok = CancellationToken()
+            let dec = BusStreamDecoder(cancellation: tok) { if let s = $0.state { decoded.append(s) } }
+            var off = 0
+            while off < wire.count {
+                let step = min(wire.count - off, 1 + nextRand(23))
+                dec.consume(Data(wire[off..<(off + step)]))
+                off += step
+            }
+            if decoded != expectedStates || tok.isCancelled || dec.outcome().error != nil {
+                fuzzFailures += 1
+            }
+        }
+        expect(fuzzFailures == 0, "200 randomized chunked HTTP/1.1 fragmentation trials decoded identically")
+
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         let executor = ProcessExecutor()
         let noisy = executor.run(executable: executable, arguments: ["--fixture-large-stderr"], timeout: 8)

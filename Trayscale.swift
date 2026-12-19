@@ -51,8 +51,20 @@ private enum MenuBarIconState {
 // Pure AppKit/CoreGraphics vector icons: a crisp 3x3 dot-matrix template icon
 // for the menu bar (adapts automatically to Light/Dark mode) and a rounded
 // squircle application icon for alerts, notifications, and Finder.
+@MainActor
 private enum TrayscaleIcons {
+    private static var menuBarCache: [MenuBarIconState: NSImage] = [:]
+    private static var symbolCache: [String: NSImage] = [:]
+
+    static func symbol(_ name: String) -> NSImage? {
+        if let cached = symbolCache[name] { return cached }
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        symbolCache[name] = img
+        return img
+    }
+
     static func menuBarIcon(state: MenuBarIconState) -> NSImage {
+        if let cached = menuBarCache[state] { return cached }
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             // 3x3 dot coordinates (row 0 = bottom, row 2 = top in non-flipped coords).
@@ -128,10 +140,11 @@ private enum TrayscaleIcons {
             return true
         }
         image.isTemplate = true
+        menuBarCache[state] = image
         return image
     }
 
-    static func appIconImage(dimension: CGFloat = 512) -> NSImage {
+    static func appIconImage(dimension: CGFloat = 256) -> NSImage {
         let size = NSSize(width: dimension, height: dimension)
         let image = NSImage(size: size, flipped: false) { _ in
             let inset = dimension * 0.08
@@ -310,6 +323,8 @@ private enum ManagedRoutingOperations {
         let deadline = ProcessInfo.processInfo.systemUptime + 6
         var previousUpdate: TimeInterval?
         var previousSequence: UInt64?
+        let pollSchedule: [TimeInterval] = [0.03, 0.06, 0.1, 0.15, 0.2]
+        var pollIndex = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -340,7 +355,9 @@ private enum ManagedRoutingOperations {
                 previousUpdate = status.updatedAt
                 previousSequence = status.observationSequence
             }
-            guard cancellation.wait(for: 0.2) else { throw TailscaleClientError.cancelled }
+            let delay = pollSchedule[min(pollIndex, pollSchedule.count - 1)]
+            pollIndex += 1
+            guard cancellation.wait(for: delay) else { throw TailscaleClientError.cancelled }
         }
         throw RouteHelperClientError.notPrepared("Managed routing is not ready yet. Check its status and try again after it identifies the physical connection and Tailscale interface.")
     }
@@ -351,6 +368,8 @@ private enum ManagedRoutingOperations {
         catch RouteHelperClientError.cancelled { throw TailscaleClientError.cancelled }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         var lastResponse: RouteHelperResponse?
+        let pollSchedule: [TimeInterval] = [0.05, 0.1, 0.2, 0.3]
+        var pollIndex = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             if cancellation.isCancelled { throw TailscaleClientError.cancelled }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -363,7 +382,9 @@ private enum ManagedRoutingOperations {
             }
             lastResponse = response
             if response.ok { return response }
-            guard cancellation.wait(for: 0.3) else { throw TailscaleClientError.cancelled }
+            let delay = pollSchedule[min(pollIndex, pollSchedule.count - 1)]
+            pollIndex += 1
+            guard cancellation.wait(for: delay) else { throw TailscaleClientError.cancelled }
         }
         return lastResponse ?? RouteHelperResponse(ok: false, error: "The helper has not finished clearing the previous Exit Node. Try disabling managed routing again.")
     }
@@ -483,12 +504,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var status: TailscaleStatus? {
         didSet {
             if egressToken != nil {
-                let oldExit = peers.first { $0.exitNode == true }?.transferTarget
-                let newExit = status?.peer?.values.first { $0.exitNode == true }
-                if let oldExit, let newExit {
-                    if !oldExit.matches(newExit) { cancelEgressCheck() }
-                } else if oldExit != nil || newExit != nil {
+                if oldValue?.backendState != status?.backendState || oldValue?.selfNode?.id != status?.selfNode?.id {
                     cancelEgressCheck()
+                } else {
+                    let oldExit = peers.first { $0.exitNode == true }?.transferTarget
+                    let newExit = status?.peer?.values.first { $0.exitNode == true }
+                    if let oldExit, let newExit {
+                        if !oldExit.matches(newExit) { cancelEgressCheck() }
+                    } else if oldExit != nil || newExit != nil {
+                        cancelEgressCheck()
+                    }
                 }
             }
             // Build the menu's device lists once per snapshot, not on each
@@ -526,8 +551,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hovering = false
     private var statusRefresh = StatusRefreshQueue()
     private var lastIcon: MenuBarIconState?
-    private var refreshTimer: Timer?
-    private var routingTimer: Timer?
+    private var periodicRefreshWork: DispatchWorkItem?
+    private var routingPollWork: DispatchWorkItem?
     private var routingStatus: RouteHelperStatus? {
         didSet {
             if egressToken != nil, oldValue?.physicalInterface != routingStatus?.physicalInterface ||
@@ -697,20 +722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startBusWatcher()
         refreshStatus()
         refreshRoutingHelper(force: true)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshStatus() }
-        }
-        if let timer = refreshTimer {
-            timer.tolerance = 3.0
-            RunLoop.main.add(timer, forMode: .common)
-        }
-        routingTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshRoutingHelper() }
-        }
-        if let timer = routingTimer {
-            timer.tolerance = 0.5
-            RunLoop.main.add(timer, forMode: .common)
-        }
+        schedulePeriodicRefresh()
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -719,8 +731,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
         logger.info("Stopping Trayscale subprocesses")
-        refreshTimer?.invalidate()
-        routingTimer?.invalidate()
+        periodicRefreshWork?.cancel(); periodicRefreshWork = nil
+        routingPollWork?.cancel(); routingPollWork = nil
         refreshWork?.cancel()
         cancelEgressCheck()
         preflightToken?.cancel()
@@ -736,6 +748,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func willSleep() {
         sleeping = true
+        periodicRefreshWork?.cancel(); periodicRefreshWork = nil
+        routingPollWork?.cancel(); routingPollWork = nil
+        refreshWork?.cancel(); refreshWork = nil
         cancelEgressCheck()
         preflightToken?.cancel()
         statusRefresh.invalidate()
@@ -751,6 +766,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher?.reconnect()
         refreshStatus()
         refreshRoutingHelper(force: true)
+        schedulePeriodicRefresh()
+    }
+
+    private func schedulePeriodicRefresh() {
+        periodicRefreshWork?.cancel()
+        periodicRefreshWork = nil
+        guard !terminating, !sleeping else { return }
+        // With a healthy IPN event stream pushing state/prefs immediately and
+        // instant ~1ms native refresh on menu open, idle background polls need
+        // only run every 120s (20s when recovering from stream/daemon loss).
+        let interval: TimeInterval = (watchError == nil && daemonReachable && running && openMenu == nil) ? 120 : 20
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.periodicRefreshWork = nil
+            self.refreshStatus()
+            self.schedulePeriodicRefresh()
+        }
+        periodicRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     private func startBusWatcher() {
@@ -843,6 +877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 else { self.stopInboxWait() }
                 self.updateIcon()
+                self.schedulePeriodicRefresh()
                 completions.forEach { $0() }
             }
         }
@@ -941,7 +976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 private extension AppDelegate {
     private var routingPollInterval: TimeInterval {
         if openMenu != nil { return 2 }
-        guard managedRoutingEnabled, routingError == nil, let snapshot = routingStatus else { return 15 }
+        if routingStatus == nil { return 60 }
+        guard managedRoutingEnabled, routingError == nil, let snapshot = routingStatus else { return 30 }
         switch snapshot.phase {
         case "preparing", "restoring", "waiting", "conflict", "error", "degraded", "blocked":
             return 2
@@ -954,10 +990,33 @@ private extension AppDelegate {
         }
     }
 
+    private func scheduleNextRoutingPoll() {
+        routingPollWork?.cancel()
+        routingPollWork = nil
+        guard !terminating, !sleeping else { return }
+        let delay = routingPollInterval
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.routingPollWork = nil
+            self.refreshRoutingHelper()
+        }
+        routingPollWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func refreshRoutingHelper(force: Bool = false) {
-        guard !terminating, !sleeping, !routingPollInFlight, !routingCommandInFlight, controlToken == nil else { return }
+        guard !terminating, !sleeping else { return }
+        guard !routingPollInFlight, !routingCommandInFlight, controlToken == nil else {
+            scheduleNextRoutingPoll()
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
-        if !force, let last = lastRoutingPollUptime, now - last < routingPollInterval { return }
+        if !force, let last = lastRoutingPollUptime, now - last < routingPollInterval {
+            scheduleNextRoutingPoll()
+            return
+        }
+        routingPollWork?.cancel()
+        routingPollWork = nil
         lastRoutingPollUptime = now
         routingPollInFlight = true
         let generation = routingGeneration
@@ -966,15 +1025,17 @@ private extension AppDelegate {
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.routingPollInFlight = false
-                guard self.routingGeneration == generation else { return }
-                switch result {
-                case .success(let response): self.applyRoutingResponse(response)
-                case .failure(let error):
-                    self.routingError = error.localizedDescription
-                    // Keep only the last-known opt-in state, never treat stale
-                    // route flags as current when the service is unavailable.
-                    self.updateIcon()
+                if self.routingGeneration == generation {
+                    switch result {
+                    case .success(let response): self.applyRoutingResponse(response)
+                    case .failure(let error):
+                        self.routingError = error.localizedDescription
+                        // Keep only the last-known opt-in state, never treat stale
+                        // route flags as current when the service is unavailable.
+                        self.updateIcon()
+                    }
                 }
+                self.scheduleNextRoutingPoll()
             }
         }
     }
@@ -1205,7 +1266,7 @@ private extension AppDelegate {
 
     func item(_ title: String, _ action: Selector? = nil, enabled: Bool = true, symbol: String? = nil) -> NSMenuItem {
         let result = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        if let symbol { result.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        if let symbol { result.image = TrayscaleIcons.symbol(symbol) }
         result.target = self
         result.isEnabled = enabled && action != nil
         return result
@@ -1831,8 +1892,10 @@ private extension AppDelegate {
             return
         }
         // Avoid redundant ping + CLI roundtrip if this exact peer is already pinned.
-        if let peerID = choice.target.peerID, preferences.exitNodeID == peerID,
-           preferences.autoExitNode?.isEmpty != false {
+        let sameID = choice.target.peerID != nil && preferences.exitNodeID == choice.target.peerID
+        let sameIP = (preferences.exitNodeID?.isEmpty != false)
+            && TailscaleNetworkHelpers.canonicalIP(preferences.exitNodeIP ?? "") == TailscaleNetworkHelpers.canonicalIP(choice.target.address)
+        if (sameID || sameIP) && preferences.autoExitNode?.isEmpty != false {
             refreshStatus()
             refreshRoutingHelper(force: true)
             return
@@ -2091,7 +2154,7 @@ private extension AppDelegate {
     }
 
     func send(_ selection: DropSelection, to target: TransferTarget) {
-        guard !terminating, running, daemonReachable else {
+        guard !terminating, !sleeping, running, daemonReachable else {
             notify("Taildrop Unavailable", "Tailscale is not connected.")
             return
         }

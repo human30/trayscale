@@ -258,6 +258,10 @@ struct MenuTests {
         _ = app.fixtureMenu(status: status, preferences: otherExit, routing: dual)
         expect(check.isCancelled && submenu("Exit Node")?.item(withTitle: "Verify Egress IP…")?.isEnabled == true,
                "a peer switch cancels stale public IP results")
+        let disconnectCheck = app.fixtureEgressCheck()
+        let stoppedStatus = try decoder.decode(TailscaleStatus.self, from: Data(#"{"BackendState":"Stopped","Self":{"ID":"self","HostName":"local","UserID":1}}"#.utf8))
+        _ = app.fixtureMenu(status: stoppedStatus, preferences: prefs, routing: ready)
+        expect(disconnectCheck.isCancelled, "disconnecting Tailscale cancels an in-flight egress check")
         let advertising = try decoder.decode(DaemonPreferences.self, from: Data(#"{"AdvertiseRoutes":["0.0.0.0/0"]}"#.utf8))
         _ = app.fixtureMenu(status: status, preferences: advertising, routing: ready)
         expect(submenu("Exit Node")?.item(withTitle: "beta")?.isEnabled == false,

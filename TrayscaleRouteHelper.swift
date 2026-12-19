@@ -1005,6 +1005,37 @@ private final class RouteController {
     private var repairCounts: [String: Int] = [:]
     private var familyBlockedUntil: [RouteFamily: TimeInterval] = [:]
     private var lastDaemonError: String?
+    private var monitoringHandler: ((Bool) -> Void)?
+    private var monitoringActive = false
+
+    var onMonitoringChanged: ((Bool) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return monitoringHandler }
+        set { lock.lock(); monitoringHandler = newValue; lock.unlock() }
+    }
+
+    var isMonitoringActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return monitoringActive
+    }
+
+    var needsInitialMonitoring: Bool {
+        lock.lock()
+        let active = desiredEnabled || !journal.isIdle || wasActivelyManaging
+        monitoringActive = active
+        lock.unlock()
+        return active
+    }
+
+    private func setMonitoringActive(_ active: Bool) {
+        lock.lock()
+        if !active && desiredEnabled { lock.unlock(); return }
+        guard monitoringActive != active else { lock.unlock(); return }
+        monitoringActive = active
+        let handler = monitoringHandler
+        lock.unlock()
+        handler?(active)
+    }
 
     init(adapter: MacRoutingAdapter) throws {
         self.adapter = adapter
@@ -1111,7 +1142,9 @@ private final class RouteController {
             generation &+= 1
         }
         let response = publicStatus
+        let shouldMonitor = desiredEnabled
         lock.unlock()
+        if action == .enable && shouldMonitor { setMonitoringActive(true) }
         if action != .status {
             queue.async { [weak self] in self?.failureBackoff = 1 }
             schedule()
@@ -1196,10 +1229,11 @@ private final class RouteController {
         let state = enabledState()
         journal.enabled = state.0
         // With no recovery work left, an installed but disabled helper needs
-        // neither LocalAPI subprocesses nor a kernel route dump. Keep the
-        // version and status heartbeat available to the menu app.
+        // neither LocalAPI sockets nor PF_ROUTE/SCDynamicStore subscriptions.
+        // Keep the version and status heartbeat available to the menu app.
         if !cleanupOnly, journal.isIdle, !wasActivelyManaging {
             daemonHold = DaemonRouteHold()
+            setMonitoringActive(false)
             var problem: String?
             do { try saveJournal() }
             catch { problem = error.localizedDescription; schedule(after: 5) }
@@ -1458,6 +1492,8 @@ private final class RouteController {
     func shutdown(completion: @escaping (Bool) -> Void) {
         lock.lock()
         stopping = true
+        monitoringActive = false
+        monitoringHandler = nil
         generation &+= 1
         scheduleToken &+= 1
         scheduledWork?.cancel()
@@ -1473,6 +1509,7 @@ private final class NetworkObserver {
     var changed: (() -> Void)?
     private var dynamicStore: SCDynamicStore?
     private var routeSource: DispatchSourceRead?
+    private var running = false
     private let queue = DispatchQueue(label: "local.trayscale.routing.network", qos: .utility)
 
     // Filter out high-frequency ARP/NDP host-clone and lookup chatter on
@@ -1502,44 +1539,52 @@ private final class NetworkObserver {
     }
 
     func start() {
-        var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
-        dynamicStore = SCDynamicStoreCreate(nil, "local.trayscale.routing.network" as CFString, { _, _, context in
-            guard let context else { return }
-            Unmanaged<NetworkObserver>.fromOpaque(context).takeUnretainedValue().changed?()
-        }, &context)
-        if let store = dynamicStore {
-            let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6", DNSObserver.tailscaleGlobalDNSKey] as CFArray
-            let patterns = ["State:/Network/Service/.*/IPv[46]", "State:/Network/Interface/.*/Link"] as CFArray
-            SCDynamicStoreSetNotificationKeys(store, keys, patterns)
-            SCDynamicStoreSetDispatchQueue(store, queue)
-        }
-        let fd = socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC)
-        if fd >= 0 {
-            _ = fcntl(fd, F_SETFL, O_NONBLOCK); _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-            source.setEventHandler { [weak self] in
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                var relevant = false
-                var drained = 0
-                for _ in 0..<64 {
-                    let amount = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-                    if amount <= 0 { break }
-                    drained += 1
-                    if !relevant && NetworkObserver.shouldWakeForRouteMessage(buffer, length: amount) {
-                        relevant = true
-                    }
-                }
-                // If the burst hit the 64-message drain cap, wake conservatively.
-                if relevant || drained == 64 { self?.changed?() }
+        queue.sync {
+            guard !running else { return }
+            running = true
+            var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+            dynamicStore = SCDynamicStoreCreate(nil, "local.trayscale.routing.network" as CFString, { _, _, context in
+                guard let context else { return }
+                Unmanaged<NetworkObserver>.fromOpaque(context).takeUnretainedValue().changed?()
+            }, &context)
+            if let store = dynamicStore {
+                let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6", DNSObserver.tailscaleGlobalDNSKey] as CFArray
+                let patterns = ["State:/Network/Service/.*/IPv[46]", "State:/Network/Interface/.*/Link"] as CFArray
+                SCDynamicStoreSetNotificationKeys(store, keys, patterns)
+                SCDynamicStoreSetDispatchQueue(store, queue)
             }
-            source.setCancelHandler { Darwin.close(fd) }
-            routeSource = source; source.resume()
+            let fd = socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC)
+            if fd >= 0 {
+                _ = fcntl(fd, F_SETFL, O_NONBLOCK); _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                source.setEventHandler { [weak self] in
+                    var buffer = [UInt8](repeating: 0, count: 8192)
+                    var relevant = false
+                    var drained = 0
+                    for _ in 0..<64 {
+                        let amount = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                        if amount <= 0 { break }
+                        drained += 1
+                        if !relevant && NetworkObserver.shouldWakeForRouteMessage(buffer, length: amount) {
+                            relevant = true
+                        }
+                    }
+                    // If the burst hit the 64-message drain cap, wake conservatively.
+                    if relevant || drained == 64 { self?.changed?() }
+                }
+                source.setCancelHandler { Darwin.close(fd) }
+                routeSource = source; source.resume()
+            }
         }
     }
 
     func stop() {
-        if let store = dynamicStore { SCDynamicStoreSetDispatchQueue(store, nil) }
-        routeSource?.cancel(); routeSource = nil; dynamicStore = nil
+        queue.sync {
+            guard running else { return }
+            running = false
+            if let store = dynamicStore { SCDynamicStoreSetDispatchQueue(store, nil) }
+            routeSource?.cancel(); routeSource = nil; dynamicStore = nil
+        }
     }
 }
 
@@ -1859,11 +1904,40 @@ private func helperSelfTest() throws {
     } catch { rejectedScopedUnknown = true }
     guard rejectedScopedUnknown else { throw HelperFailure.invalid("Unresolved scoped interface did not fail closed.") }
 
-    // Malformed/truncated RIB must fail rather than return an empty table.
+    // Malformed/truncated RIB must fail closed without trapping across all cut points.
     let truncated = Data(rib.prefix(20))
     var rejectedTruncated = false
     do { _ = try DarwinRIBReader.parse(truncated) { ifMap[$0] } } catch { rejectedTruncated = true }
     guard rejectedTruncated else { throw HelperFailure.invalid("Truncated RIB dump was not rejected.") }
+
+    // Fuzz/bounds checks on DarwinRIBReader.parse: corrupted lengths, versions, types, and masks.
+    let singleRec = RIBFixtureBuilder.record(flags: RTF_UP | RTF_GATEWAY | RTF_STATIC, index: 4,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrIn([192, 0, 2, 1]),
+        mask: [])
+    for cut in 1..<singleRec.count {
+        var threw = false
+        do { _ = try DarwinRIBReader.parse(Data(singleRec.prefix(cut))) { ifMap[$0] } } catch { threw = true }
+        guard threw else { throw HelperFailure.invalid("Truncated RIB record at byte \(cut) did not fail closed.") }
+    }
+    var badLenZero = Array(singleRec); badLenZero[0] = 0; badLenZero[1] = 0
+    var badLenHuge = Array(singleRec); badLenHuge[0] = 0xff; badLenHuge[1] = 0xff
+    var badVersion = Array(singleRec); badVersion[2] = 99
+    var badType = Array(singleRec); badType[3] = 99
+    var badSaLen = Array(singleRec); badSaLen[MemoryLayout<rt_msghdr2>.size] = 250
+    for malformed in [badLenZero, badLenHuge, badVersion, badType, badSaLen] {
+        var threw = false
+        do { _ = try DarwinRIBReader.parse(Data(malformed)) { ifMap[$0] } } catch { threw = true }
+        guard threw else { throw HelperFailure.invalid("Corrupted RIB binary record did not fail closed.") }
+    }
+    // Non-contiguous IPv4 netmask (e.g. 0xa0) must be ignored rather than misclassified as /0 or /1.
+    let nonContig = RIBFixtureBuilder.record(flags: RTF_UP | RTF_STATIC, index: 12,
+        dst: RIBFixtureBuilder.sockaddrIn([0, 0, 0, 0]),
+        gw: RIBFixtureBuilder.sockaddrLink(),
+        mask: [5, 0xff, 0, 0, 0xa0])
+    guard try DarwinRIBReader.parse(nonContig, ifNameLookup: { ifMap[$0] }).isEmpty else {
+        throw HelperFailure.invalid("Non-contiguous netmask was misclassified.")
+    }
 
     // Live read-only sysctl(NET_RT_DUMP2) smoke check on this Mac.
     _ = try DarwinRIBReader.readCurrent()
@@ -2132,41 +2206,64 @@ private struct TrayscaleRouteHelperMain {
                 let status = controller.snapshot()
                 if status.enabled || status.phase != "disabled" { controller.schedule() }
             }
-            observer.start()
             let client = TailscaleClient(configuration: RuntimeConfiguration(tailscalePath: "/usr/bin/false", socketPath: configuration.tailscaleSocket), executor: adapter.executor)
             let watcher = TailscaleBusWatcher(client: client, executor: adapter.executor,
                 requireRootPeer: true,
                 beforeConnection: { try SecureFiles.validateDaemonSocket(configuration.tailscaleSocket) })
             watcher.onEvent = { event in controller.noteDaemonEvent(event) }
             watcher.onError = { _ in controller.noteDaemonStreamError() }
-            // Validate each explicit start as well as every status/prefs query.
-            let refreshWatcher = {
-                if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil { watcher.start() }
-                else { watcher.stop() }
+            // Keep both NetworkObserver (PF_ROUTE + SCDynamicStore) and the IPN
+            // watcher suspended while disabled & idle so the dormant helper
+            // holds zero network or daemon sockets. Serialize state convergence
+            // on a dedicated queue so rapid enable/disable cannot invert order.
+            let monitoringQueue = DispatchQueue(label: "local.trayscale.routing.monitor", qos: .utility)
+            let syncMonitoring: (Bool) -> Void = { _ in
+                monitoringQueue.async {
+                    if controller.isMonitoringActive {
+                        observer.start()
+                        if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil { watcher.start() }
+                        else { watcher.stop() }
+                    } else {
+                        observer.stop()
+                        watcher.stop()
+                    }
+                }
             }
-            refreshWatcher()
+            let refreshWatcherIfActive = {
+                monitoringQueue.async {
+                    guard controller.isMonitoringActive else { return }
+                    if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil { watcher.start() }
+                    else { watcher.stop() }
+                }
+            }
+            controller.onMonitoringChanged = syncMonitoring
+            if controller.needsInitialMonitoring { syncMonitoring(true) }
             let power = PowerObserver()
             power.onWake = {
-                if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil {
-                    watcher.start()
-                    watcher.reconnect()
-                } else {
-                    watcher.stop()
+                monitoringQueue.async {
+                    guard controller.isMonitoringActive else { return }
+                    if (try? SecureFiles.validateDaemonSocket(configuration.tailscaleSocket)) != nil {
+                        watcher.start()
+                        watcher.reconnect()
+                    } else {
+                        watcher.stop()
+                    }
+                    controller.noteSystemWake()
                 }
-                controller.noteSystemWake()
             }
             power.start()
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timer.schedule(deadline: .now() + 1, repeating: 15, leeway: .milliseconds(500))
-            timer.setEventHandler { controller.schedule(); refreshWatcher() }
+            timer.schedule(deadline: .now() + 1, repeating: 15, leeway: .seconds(1))
+            timer.setEventHandler { controller.schedule(); refreshWatcherIfActive() }
             timer.resume()
             var signals: [DispatchSourceSignal] = []
             for number in [SIGTERM, SIGINT] {
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
                 source.setEventHandler {
-                    server.stop(); observer.stop(); power.stop(); watcher.stop(); timer.cancel()
+                    server.stop(); power.stop(); timer.cancel()
                     controller.shutdown { clean in
+                        monitoringQueue.sync { observer.stop(); watcher.stop() }
                         adapter.executor.cancelAllAndWait(timeout: 1)
                         HelperLog.write("Routing service stopped (clean=\(clean)).")
                         exit(clean ? 0 : 1)

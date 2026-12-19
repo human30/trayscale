@@ -248,6 +248,9 @@ struct CommandResult {
 }
 
 private final class PipeCollector {
+    // Shared concurrent queue avoids allocating two DispatchQueues + UUIDs per
+    // subprocess. DispatchSource guarantees serial delivery per source.
+    private static let sharedQueue = DispatchQueue(label: "local.trayscale.pipe", qos: .utility, attributes: .concurrent)
     private let handle: FileHandle
     private let limit: Int
     private let streaming: ((Data) -> Void)?
@@ -266,8 +269,7 @@ private final class PipeCollector {
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
             throw TailscaleClientError.invalidResponse("Failed to prepare process output pipe.")
         }
-        let queue = DispatchQueue(label: "local.trayscale.pipe.\(UUID().uuidString)", qos: .utility)
-        let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: Self.sharedQueue)
         source = reader
         reader.setEventHandler { [weak self] in self?.readAvailable() }
         let completion = finished
@@ -1098,6 +1100,7 @@ struct HTTPChunkedDecoder {
                     throw TailscaleClientError.invalidResponse("Malformed chunked LocalAPI response (missing chunk terminator).")
                 }
                 buffer.removeFirst(2)
+                if buffer.isEmpty { buffer = Data() }
                 state = .sizeLine
 
             case .trailers:
@@ -1313,6 +1316,9 @@ enum UnixHTTPClient {
             let name = line[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if name == "transfer-encoding" {
+                guard !sawTransferEncoding else {
+                    throw TailscaleClientError.invalidResponse("Duplicate Transfer-Encoding header in LocalAPI response.")
+                }
                 sawTransferEncoding = true
                 let tokens = value.split(separator: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased() }.filter { !$0.isEmpty }
                 guard tokens == ["chunked"] else {
@@ -1587,11 +1593,17 @@ final class TailscaleClient: Sendable {
             ], timeout: 8, cancellation: cancellation)
             if result.cancelled { return (nil, "Cancelled") }
             guard result.succeeded else { return (nil, result.failureMessage) }
-            guard !result.outputTruncated,
-                  let ip = EgressCheckResult.publicAddress(result.stdout, ipv6: flag == "-6") else {
-                return (nil, "No valid public IP in response")
+            guard !result.outputTruncated else { return (nil, "No valid public IP in response") }
+            let wantIPv6 = (flag == "-6")
+            if let ip = EgressCheckResult.publicAddress(result.stdout, ipv6: wantIPv6) {
+                return (ip, nil)
             }
-            return (ip, nil)
+            // On IPv4-only macOS links, getaddrinfo can synthesize ::ffff:<IPv4>
+            // for dual-stack probe hosts, causing curl -6 to return an IPv4 address.
+            if wantIPv6, EgressCheckResult.publicAddress(result.stdout, ipv6: false) != nil {
+                return (nil, "IPv6 unavailable (reached via IPv4)")
+            }
+            return (nil, "No valid public IP in response")
         }
         let group = DispatchGroup()
         let lock = NSLock()
@@ -1707,7 +1719,7 @@ final class BusStreamDecoder {
                     error = "LocalAPI response headers are too large."
                     return []
                 }
-                let header = String(decoding: pending[..<end.lowerBound], as: UTF8.self)
+                let header = String(decoding: pending[pending.startIndex..<end.lowerBound], as: UTF8.self)
                 pending.removeSubrange(pending.startIndex..<end.upperBound)
                 do {
                     let parsed = try UnixHTTPClient.parseResponseHeaders(header, maxBodyBytes: nil)
@@ -1765,7 +1777,7 @@ final class BusStreamDecoder {
                 error = "LocalAPI event exceeded the size limit."
                 return events
             }
-            let line = lineBuffer[..<newline]
+            let line = lineBuffer[lineBuffer.startIndex..<newline]
             lineBuffer.removeFirst(newline - lineBuffer.startIndex + 1)
             scannedLineBytes = 0
             if line.allSatisfy({ $0 == 13 || $0 == 32 || $0 == 9 }) { continue }
@@ -1777,7 +1789,12 @@ final class BusStreamDecoder {
                 return events
             }
         }
-        scannedLineBytes = lineBuffer.count
+        if lineBuffer.isEmpty {
+            lineBuffer = Data()
+            scannedLineBytes = 0
+        } else {
+            scannedLineBytes = lineBuffer.count
+        }
         if lineBuffer.count > maximumLine {
             error = "Incomplete LocalAPI event exceeded the size limit."
         }
