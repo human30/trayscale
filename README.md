@@ -1,4 +1,4 @@
-# Trayscale 2.6.0
+# Trayscale 2.7.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,11 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 2.7.0
+
+- **Closed-lid Prevent Sleep toggle** — Added a single-line **Prevent Sleep** menu item and right-click (or Control-click) toggle on the menu bar icon. Uses `pmset -a disablesleep 1/0` (trying passwordless `sudo -n` first, then falling back to macOS native administrator authentication) so processes stay alive even with the MacBook lid closed while display sleep and lock screen continue following macOS defaults.
+- **High-contrast active icon** — When Prevent Sleep is active, the menu bar icon switches to a high-contrast emerald green readable in both Light and Dark mode while preserving all connection, Exit Node, warning, and Taildrop drag states.
 
 ## What's new in 2.6.0
 
