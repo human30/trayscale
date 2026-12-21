@@ -273,6 +273,20 @@ struct MenuTests {
                menu.item(withTitle: "Check Inbox Now")?.isEnabled == false,
                "daemon loss disables connection and inbox actions")
         expect(menu.items.filter { $0.title == "Quit Trayscale" }.count == 1, "rebuilding the menu never duplicates actions")
+        let sleepOff = menu.item(withTitle: "Prevent Sleep")
+        expect(sleepOff != nil && sleepOff?.isEnabled == true && sleepOff?.state == .off,
+               "Prevent Sleep stays enabled even when daemon is unavailable")
+        let sleepOnMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready, preventSleep: true)
+        let sleepOn = sleepOnMenu.item(withTitle: "Prevent Sleep")
+        expect(sleepOn?.state == .on && sleepOnMenu.items.filter { $0.title == "Prevent Sleep" }.count == 1,
+               "Prevent Sleep renders as a single checked menu row when active")
+        let sleepBusyMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready, preventSleep: false, sleepToggleInFlight: true)
+        let sleepBusy = sleepBusyMenu.item(withTitle: "Updating Prevent Sleep…")
+        expect(sleepBusy != nil && sleepBusy?.isEnabled == false,
+               "Prevent Sleep disables itself with an updating title while a toggle is in flight")
+        expect(AppDelegate.fixtureMenuBarIcon(preventSleep: false).isTemplate == true &&
+               AppDelegate.fixtureMenuBarIcon(preventSleep: true).isTemplate == false,
+               "menu bar icon switches from template monochrome to colored green when Prevent Sleep is active")
         if failures > 0 { exit(1) }
         print("All menu checks passed.")
     }

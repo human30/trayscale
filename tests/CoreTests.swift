@@ -48,6 +48,17 @@ struct CoreTests {
             }
         }
 
+        expect(SleepPreventionParser.parseSleepDisabled(from: "System-wide power settings:\n SleepDisabled\t\t1\n") == true,
+               "pmset SleepDisabled 1 parses as enabled")
+        expect(SleepPreventionParser.parseSleepDisabled(from: " SleepDisabled        0\n") == false,
+               "pmset SleepDisabled 0 parses as disabled")
+        expect(SleepPreventionParser.parseSleepDisabled(from: " sleep 1\n") == nil,
+               "pmset output without SleepDisabled returns nil")
+        expect(SleepPreventionParser.isUserCanceled("execution error: User canceled. (-128)") &&
+               SleepPreventionParser.isUserCanceled("execution error: Cancelado (-128)") &&
+               !SleepPreventionParser.isUserCanceled("pmset failed"),
+               "osascript user cancel detection matches English and localized (-128) cancellation only")
+
         expect(ReceiveSummary.parse("moved 0/0 files\n") == ReceiveSummary(moved: 0, total: 0),
                "empty inbox is a zero-file result")
         expect(ReceiveSummary.parse("wrote a as b (10 bytes)\r\nmoved 1/1 files\r\n\r\n")

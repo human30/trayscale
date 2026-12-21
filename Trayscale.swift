@@ -40,7 +40,7 @@ private final class DeviceMenu: NSMenu {
     var isOwn = false
 }
 
-private enum MenuBarIconState {
+private enum MenuBarIconState: Hashable {
     case disconnected
     case connected
     case exitNodeActive
@@ -48,13 +48,21 @@ private enum MenuBarIconState {
     case dropHover
 }
 
+private struct MenuBarIconKey: Hashable {
+    let state: MenuBarIconState
+    let preventSleep: Bool
+}
+
 // Pure AppKit/CoreGraphics vector icons: a crisp 3x3 dot-matrix template icon
-// for the menu bar (adapts automatically to Light/Dark mode) and a rounded
+// for the menu bar (adapts automatically to Light/Dark mode, and switches to
+// a high-contrast green tint when Prevent Sleep is active) and a rounded
 // squircle application icon for alerts, notifications, and Finder.
 @MainActor
 private enum TrayscaleIcons {
-    private static var menuBarCache: [MenuBarIconState: NSImage] = [:]
+    private static var menuBarCache: [MenuBarIconKey: NSImage] = [:]
     private static var symbolCache: [String: NSImage] = [:]
+    // High-contrast emerald green readable on both Light and Dark macOS menu bars.
+    private static let preventSleepColor = NSColor(srgbRed: 0.12, green: 0.78, blue: 0.35, alpha: 1.0)
 
     static func symbol(_ name: String) -> NSImage? {
         if let cached = symbolCache[name] { return cached }
@@ -63,8 +71,10 @@ private enum TrayscaleIcons {
         return img
     }
 
-    static func menuBarIcon(state: MenuBarIconState) -> NSImage {
-        if let cached = menuBarCache[state] { return cached }
+    static func menuBarIcon(state: MenuBarIconState, preventSleep: Bool = false) -> NSImage {
+        let key = MenuBarIconKey(state: state, preventSleep: preventSleep)
+        if let cached = menuBarCache[key] { return cached }
+        let baseColor = preventSleep ? preventSleepColor : NSColor.black
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             // 3x3 dot coordinates (row 0 = bottom, row 2 = top in non-flipped coords).
@@ -85,13 +95,13 @@ private enum TrayscaleIcons {
                     let alpha: CGFloat
                     switch state {
                     case .disconnected:
-                        alpha = 0.28
+                        alpha = preventSleep ? 0.38 : 0.28
                     case .dropHover:
                         alpha = isActiveDot(col: col, row: row) ? 1.0 : 0.55
                     case .connected, .exitNodeActive, .exitNodeWarning:
-                        alpha = isActiveDot(col: col, row: row) ? 1.0 : 0.32
+                        alpha = isActiveDot(col: col, row: row) ? 1.0 : (preventSleep ? 0.38 : 0.32)
                     }
-                    NSColor.black.withAlphaComponent(alpha).setFill()
+                    baseColor.withAlphaComponent(alpha).setFill()
                     let rect = NSRect(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2)
                     NSBezierPath(ovalIn: rect).fill()
                 }
@@ -103,7 +113,7 @@ private enum TrayscaleIcons {
                 slash.line(to: NSPoint(x: 15.5, y: 15.5))
                 slash.lineWidth = 1.6
                 slash.lineCapStyle = .round
-                NSColor.black.withAlphaComponent(0.9).setStroke()
+                baseColor.withAlphaComponent(0.9).setStroke()
                 slash.stroke()
             case .exitNodeActive:
                 // Crisp upward-right egress arrow in the top-right slot.
@@ -116,7 +126,7 @@ private enum TrayscaleIcons {
                 arrow.lineWidth = 1.5
                 arrow.lineCapStyle = .round
                 arrow.lineJoinStyle = .round
-                NSColor.black.setStroke()
+                baseColor.setStroke()
                 arrow.stroke()
             case .exitNodeWarning:
                 // Crisp warning exclamation in the top-right slot.
@@ -125,22 +135,22 @@ private enum TrayscaleIcons {
                 stem.line(to: NSPoint(x: 14.5, y: 13.4))
                 stem.lineWidth = 1.7
                 stem.lineCapStyle = .round
-                NSColor.black.setStroke()
+                baseColor.setStroke()
                 stem.stroke()
-                NSColor.black.setFill()
+                baseColor.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 13.6, y: 10.9, width: 1.8, height: 1.8)).fill()
             case .dropHover:
                 let ring = NSBezierPath(roundedRect: NSRect(x: 1.0, y: 1.0, width: 16.0, height: 16.0), xRadius: 3.5, yRadius: 3.5)
                 ring.lineWidth = 1.3
-                NSColor.black.setStroke()
+                baseColor.setStroke()
                 ring.stroke()
             case .connected:
                 break
             }
             return true
         }
-        image.isTemplate = true
-        menuBarCache[state] = image
+        image.isTemplate = !preventSleep
+        menuBarCache[key] = image
         return image
     }
 
@@ -424,6 +434,7 @@ private final class NativeNotifier: NSObject, UNUserNotificationCenterDelegate {
 
 private final class StatusBarDropView: NSView {
     var onClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
     var onDrop: (([URL]) -> Void)?
 
@@ -450,12 +461,14 @@ private final class StatusBarDropView: NSView {
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) {
             super.mouseDown(with: event)
+        } else if event.modifierFlags.contains(.control) {
+            onRightClick?()
         } else {
             onClick?()
         }
     }
 
-    override func rightMouseDown(with event: NSEvent) { onClick?() }
+    override func rightMouseDown(with event: NSEvent) { onRightClick?() }
 
     private func urls(_ sender: NSDraggingInfo) -> [URL] {
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
@@ -550,7 +563,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var running = false
     private var hovering = false
     private var statusRefresh = StatusRefreshQueue()
-    private var lastIcon: MenuBarIconState?
+    private var lastIcon: MenuBarIconKey?
+    private var preventSleepEnabled = false
+    private var sleepRefreshInFlight = false
+    private var sleepToggleInFlight = false
+    private var sleepStateGeneration = 0
+    private weak var sleepMenuItem: NSMenuItem?
     private var periodicRefreshWork: DispatchWorkItem?
     private var routingPollWork: DispatchWorkItem?
     private var routingStatus: RouteHelperStatus? {
@@ -707,12 +725,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mainMenu.autoenablesItems = false
         if let button = statusItem.button {
             button.target = self
-            button.action = #selector(openMainMenu)
+            button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityLabel("Tailscale")
             let dropView = StatusBarDropView(frame: button.bounds)
             dropView.autoresizingMask = [.width, .height]
             dropView.onClick = { [weak self] in self?.openMainMenu() }
+            dropView.onRightClick = { [weak self] in self?.toggleSleepPrevention() }
             dropView.onHover = { [weak self] value in self?.hovering = value; self?.updateIcon() }
             dropView.onDrop = { [weak self] urls in self?.validateSelection(urls, target: nil) }
             button.addSubview(dropView)
@@ -721,6 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifier?.requestPermission()
         startBusWatcher()
         refreshStatus()
+        refreshSleepPrevention()
         refreshRoutingHelper(force: true)
         schedulePeriodicRefresh()
         let workspace = NSWorkspace.shared.notificationCenter
@@ -765,6 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inboxRetrySeconds = 2
         watcher?.reconnect()
         refreshStatus()
+        refreshSleepPrevention()
         refreshRoutingHelper(force: true)
         schedulePeriodicRefresh()
     }
@@ -781,6 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.periodicRefreshWork = nil
             self.refreshStatus()
+            self.refreshSleepPrevention()
             self.schedulePeriodicRefresh()
         }
         periodicRefreshWork = work
@@ -943,20 +965,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if !daemonReachable || !running { iconState = .disconnected }
         else if hasExit { iconState = exitCovered ? .exitNodeActive : .exitNodeWarning }
         else { iconState = .connected }
-        if iconState != lastIcon {
-            let icon = TrayscaleIcons.menuBarIcon(state: iconState)
+        let iconKey = MenuBarIconKey(state: iconState, preventSleep: preventSleepEnabled)
+        if iconKey != lastIcon {
+            let icon = TrayscaleIcons.menuBarIcon(state: iconState, preventSleep: preventSleepEnabled)
             icon.accessibilityDescription = "Tailscale"
             button.image = icon
             button.title = ""
-            lastIcon = iconState
+            lastIcon = iconKey
         }
         button.highlight(hovering || openMenu != nil)
         let state = daemonReachable ? (running ? "Connected" : "Disconnected") : "Checking daemon connection"
         let transfers = sends.count + (receiveToken == nil ? 0 : 1)
         let transferSuffix = transfers > 0 ? " · \(transfers) \(transfers == 1 ? "transfer" : "transfers")" : ""
         let routingSuffix = hasExit ? " · Exit routing: \(routingSummary)" : ""
+        let sleepSuffix = sleepToggleInFlight ? " · Updating Prevent Sleep…" : (preventSleepEnabled ? " · Prevent Sleep" : "")
         let controlSuffix = controlStatusLabel.map { " · \($0)" } ?? ""
-        let detail = "Tailscale: \(state)\(routingSuffix)\(transferSuffix)\(controlSuffix)"
+        let detail = "Tailscale: \(state)\(routingSuffix)\(sleepSuffix)\(transferSuffix)\(controlSuffix)"
         if button.toolTip != detail {
             button.toolTip = detail
             button.setAccessibilityLabel(detail)
@@ -1247,10 +1271,104 @@ private extension AppDelegate {
 
 @MainActor
 private extension AppDelegate {
+    @objc func statusItemClicked(_ sender: Any?) {
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || event.type == .rightMouseDown ||
+           ((event.type == .leftMouseUp || event.type == .leftMouseDown) && event.modifierFlags.contains(.control)) {
+            toggleSleepPrevention()
+        } else {
+            openMainMenu()
+        }
+    }
+
     @objc func openMainMenu() {
         refreshStatus()
+        refreshSleepPrevention()
         refreshRoutingHelper(force: true)
         presentMenu(mainMenu)
+    }
+
+    func refreshSleepPrevention() {
+        guard !terminating, !sleeping, !sleepRefreshInFlight, !sleepToggleInFlight else { return }
+        sleepRefreshInFlight = true
+        let generation = sleepStateGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
+            let parsed = result.succeeded ? SleepPreventionParser.parseSleepDisabled(from: result.stdout) : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sleepRefreshInFlight = false
+                guard !self.terminating, !self.sleepToggleInFlight,
+                      self.sleepStateGeneration == generation,
+                      let parsed else { return }
+                if self.preventSleepEnabled != parsed {
+                    self.preventSleepEnabled = parsed
+                    self.updateIcon()
+                    if self.openMenu === self.mainMenu, let sleepItem = self.sleepMenuItem {
+                        sleepItem.state = parsed ? .on : .off
+                        sleepItem.image = TrayscaleIcons.symbol(parsed ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    }
+                }
+            }
+        }
+    }
+
+    @objc func toggleSleepPrevention() {
+        guard !terminating, !sleeping, !sleepToggleInFlight else { return }
+        let target = !preventSleepEnabled
+        let value = target ? "1" : "0"
+        sleepToggleInFlight = true
+        sleepStateGeneration += 1
+        updateIcon()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var cmdResult = ProcessExecutor.shared.run(
+                executable: "/usr/bin/sudo",
+                arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value],
+                timeout: 5
+            )
+            if !cmdResult.succeeded && !cmdResult.cancelled {
+                let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
+                cmdResult = ProcessExecutor.shared.run(
+                    executable: "/usr/bin/osascript",
+                    arguments: ["-e", script],
+                    timeout: 120
+                )
+            }
+            let observed: Bool?
+            if !cmdResult.cancelled {
+                let verify = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
+                observed = verify.succeeded ? SleepPreventionParser.parseSleepDisabled(from: verify.stdout) : nil
+            } else {
+                observed = nil
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                self.sleepToggleInFlight = false
+                if let observed {
+                    self.preventSleepEnabled = observed
+                } else if cmdResult.succeeded {
+                    self.preventSleepEnabled = target
+                }
+                self.updateIcon()
+                if !cmdResult.succeeded {
+                    let errText = cmdResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cmdResult.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
+                        let detail: String
+                        if cmdResult.timedOut {
+                            detail = "Timed out waiting for administrator authorization."
+                        } else if !errText.isEmpty {
+                            detail = errText
+                        } else {
+                            detail = "pmset exited with status \(cmdResult.exitCode)."
+                        }
+                        self.notify("Sleep Prevention Failed", detail)
+                    }
+                } else if let observed, observed != target {
+                    self.notify("Sleep Prevention Unchanged",
+                                "macOS still reports SleepDisabled=\(observed ? 1 : 0) after running pmset.")
+                }
+            }
+        }
     }
 
     func presentMenu(_ menu: NSMenu) {
@@ -1295,6 +1413,13 @@ private extension AppDelegate {
                           #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight,
                           symbol: "power")
         menu.addItem(toggle)
+        let sleepItem = item(sleepToggleInFlight ? "Updating Prevent Sleep…" : "Prevent Sleep",
+                             #selector(toggleSleepPrevention), enabled: !sleepToggleInFlight,
+                             symbol: preventSleepEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
+        sleepItem.state = preventSleepEnabled ? .on : .off
+        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Right-click the menu bar icon to toggle."
+        sleepMenuItem = sleepItem
+        menu.addItem(sleepItem)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
             menu.items.last?.toolTip = "Sign in at \(url.host ?? "Tailscale")"
@@ -1647,6 +1772,7 @@ private extension AppDelegate {
         lastProfileRefresh = nil
         statusRefresh.invalidate()
         refreshStatus()
+        refreshSleepPrevention()
         refreshRoutingHelper(force: true)
     }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
@@ -1659,7 +1785,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.6.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.7.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -1670,6 +1796,7 @@ private extension AppDelegate {
         if let error = watchError { lines.append("Event Stream Error: \(error)") }
         if let error = preferenceError { lines.append("Preferences Error: \(error)") }
         if let error = lastInboxError { lines.append("Receive Error: \(error)") }
+        lines.append("Prevent Sleep (Closed-Lid): \(preventSleepEnabled ? "Enabled" : "Disabled")")
         lines.append("Managed Routing: \(routingSummary)")
         if let error = routingError { lines.append("Routing Helper Error: \(error)") }
         lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
@@ -2466,16 +2593,23 @@ extension AppDelegate {
     // Exercise the real menu without registering a status item, launching
     // background services or requesting notification permission.
     func fixtureMenu(status: TailscaleStatus?, preferences: DaemonPreferences?,
-                     routing: RouteHelperStatus, refreshing: Bool = false) -> NSMenu {
+                     routing: RouteHelperStatus, refreshing: Bool = false,
+                     preventSleep: Bool = false, sleepToggleInFlight: Bool = false) -> NSMenu {
         self.status = status
         self.preferences = preferences
         self.routingStatus = routing
+        self.preventSleepEnabled = preventSleep
+        self.sleepToggleInFlight = sleepToggleInFlight
         daemonReachable = status != nil
         running = status?.backendState == "Running"
         if refreshing { _ = statusRefresh.begin() }
         mainMenu.autoenablesItems = false
         menuNeedsUpdate(mainMenu)
         return mainMenu
+    }
+
+    static func fixtureMenuBarIcon(preventSleep: Bool) -> NSImage {
+        TrayscaleIcons.menuBarIcon(state: .connected, preventSleep: preventSleep)
     }
 
     func fixtureEgressCheck() -> CancellationToken {

@@ -1965,3 +1965,20 @@ final class TailscaleBusWatcher {
         }
     }
 }
+
+enum SleepPreventionParser {
+    static func parseSleepDisabled(from output: String) -> Bool? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let tokens = rawLine.split(whereSeparator: \.isWhitespace)
+            guard tokens.count >= 2, tokens[0].lowercased() == "sleepdisabled" else { continue }
+            if tokens[1] == "1" { return true }
+            if tokens[1] == "0" { return false }
+        }
+        return nil
+    }
+
+    static func isUserCanceled(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("user canceled") || lower.contains("user cancelled") || lower.contains("(-128)")
+    }
+}
