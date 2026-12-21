@@ -287,6 +287,20 @@ struct MenuTests {
         expect(AppDelegate.fixtureMenuBarIcon(preventSleep: false).isTemplate == true &&
                AppDelegate.fixtureMenuBarIcon(preventSleep: true).isTemplate == false,
                "menu bar icon switches from template monochrome to colored green when Prevent Sleep is active")
+        var matchingHelper = ready
+        matchingHelper.helperVersion = RouteHelperLocation.helperVersion
+        let matchedMenu = app.fixtureMenu(status: status, preferences: prefs, routing: matchingHelper)
+        expect(matchedMenu.items.allSatisfy { !$0.title.contains("Helper Update") },
+               "matching RouteHelperLocation.helperVersion does not show Helper Update")
+        var outdatedHelper = ready
+        outdatedHelper.helperVersion = "2.5.4"
+        let outdatedMenu = app.fixtureMenu(status: status, preferences: prefs, routing: outdatedHelper)
+        let outdatedExit = outdatedMenu.items.first { $0.title.hasPrefix("Exit Node") }
+        let outdatedRouting = outdatedExit?.submenu?.items.first { $0.title.hasPrefix("Managed Exit Routing") }
+        expect(outdatedExit?.title.contains("Helper Update") == true &&
+               outdatedRouting?.title.contains("Update") == true &&
+               outdatedRouting?.submenu?.items.contains { $0.title.hasPrefix("Helper Update Needed (v2.5.4 vs v\(RouteHelperLocation.helperVersion))") } == true,
+               "outdated helper version surfaces Helper Update Needed against RouteHelperLocation.helperVersion")
         if failures > 0 { exit(1) }
         print("All menu checks passed.")
     }

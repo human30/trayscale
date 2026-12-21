@@ -40,9 +40,11 @@ done
 
 [ "$(/usr/bin/uname -s)" = "Darwin" ] || fail "Building a macOS .dmg requires macOS."
 INSTALLER_VERSION="$(/usr/bin/awk '$1 == "plist_string" && $2 == "CFBundleShortVersionString" { print $3; exit }' "$ROOT_DIR/install.sh")"
-HELPER_VERSION="$(/usr/bin/sed -n 's/.*RouteHelperStatus(helperVersion: "\([^"]*\)").*/\1/p' "$ROOT_DIR/TrayscaleRouteHelper.swift" | /usr/bin/head -n 1)"
+HELPER_VERSION="$(/usr/bin/sed -n 's/.*static let helperVersion = "\([^"]*\)".*/\1/p' "$ROOT_DIR/RouteHelperProtocol.swift" | /usr/bin/head -n 1)"
 [ -n "$INSTALLER_VERSION" ] || fail "Unable to read version from install.sh."
-[ -n "$HELPER_VERSION" ] || fail "Unable to read helperVersion from TrayscaleRouteHelper.swift."
+[ -n "$HELPER_VERSION" ] || fail "Unable to read helperVersion from RouteHelperProtocol.swift."
+/usr/bin/grep -Fq 'RouteHelperStatus(helperVersion: RouteHelperLocation.helperVersion)' "$ROOT_DIR/TrayscaleRouteHelper.swift" \
+    || fail "TrayscaleRouteHelper.swift must use RouteHelperLocation.helperVersion."
 if [ -z "$VERSION" ]; then
     VERSION="$INSTALLER_VERSION"
 fi
@@ -50,10 +52,7 @@ VERSION="${VERSION#v}"
 case "$VERSION" in
     *[!0-9A-Za-z._-]*|'') fail "Invalid version string: $VERSION" ;;
 esac
-# Prevent releasing a DMG whose app version disagrees with the bundled helper
-# binary (which would permanently show "Helper Update Needed").
 [ "$VERSION" = "$INSTALLER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != install.sh ($INSTALLER_VERSION)."
-[ "$VERSION" = "$HELPER_VERSION" ] || fail "Version mismatch: --version ($VERSION) != TrayscaleRouteHelper.swift ($HELPER_VERSION)."
 BUNDLE_VERSION="${VERSION%%-*}"
 [[ "$BUNDLE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "CFBundleVersion must be numeric dotted X.Y.Z: $BUNDLE_VERSION"
 
