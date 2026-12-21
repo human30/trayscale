@@ -866,6 +866,40 @@ struct StatusRefreshQueue {
     }
 }
 
+struct OptBool: Decodable, Equatable {
+    let boolValue: Bool?
+
+    init(_ boolValue: Bool?) { self.boolValue = boolValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            boolValue = nil
+        } else if let value = try? container.decode(Bool.self) {
+            boolValue = value
+        } else if let text = try? container.decode(String.self) {
+            switch text.lowercased() {
+            case "true": boolValue = true
+            case "false": boolValue = false
+            default: boolValue = nil
+            }
+        } else {
+            boolValue = nil
+        }
+    }
+}
+
+struct AppConnectorPreferences: Decodable, Equatable {
+    let advertise: Bool?
+    enum CodingKeys: String, CodingKey { case advertise = "Advertise" }
+}
+
+struct AutoUpdatePreferences: Decodable, Equatable {
+    let check: Bool?
+    let apply: OptBool?
+    enum CodingKeys: String, CodingKey { case check = "Check", apply = "Apply" }
+}
+
 struct DaemonPreferences: Decodable {
     let wantRunning: Bool?
     let corpDNS: Bool?
@@ -875,20 +909,407 @@ struct DaemonPreferences: Decodable {
     let exitNodeIP: String?
     let autoExitNode: String?
     let advertiseRoutes: [String]?
+    let shieldsUp: Bool?
+    let runSSH: Bool?
+    let runWebClient: Bool?
+    let hostname: String?
+    let profileName: String?
+    let operatorUser: String?
+    let postureChecking: Bool?
+    let appConnector: AppConnectorPreferences?
+    let autoUpdate: AutoUpdatePreferences?
+    let relayServerPort: UInt16?
+    let relayServerStaticEndpoints: [String]?
+
     enum CodingKeys: String, CodingKey {
         case wantRunning = "WantRunning", corpDNS = "CorpDNS", routeAll = "RouteAll"
         case exitNodeAllowLANAccess = "ExitNodeAllowLANAccess"
         case exitNodeID = "ExitNodeID", exitNodeIP = "ExitNodeIP", autoExitNode = "AutoExitNode"
         case advertiseRoutes = "AdvertiseRoutes"
+        case shieldsUp = "ShieldsUp", runSSH = "RunSSH", runWebClient = "RunWebClient"
+        case hostname = "Hostname", profileName = "ProfileName", operatorUser = "OperatorUser"
+        case postureChecking = "PostureChecking", appConnector = "AppConnector"
+        case autoUpdate = "AutoUpdate", relayServerPort = "RelayServerPort"
+        case relayServerStaticEndpoints = "RelayServerStaticEndpoints"
     }
+
     var advertisesExitNode: Bool {
         advertiseRoutes?.contains("0.0.0.0/0") == true || advertiseRoutes?.contains("::/0") == true
     }
+
+    var advertisedSubnetRoutes: [String] {
+        (advertiseRoutes ?? []).filter { $0 != "0.0.0.0/0" && $0 != "::/0" }
+    }
+
+    var advertisesAppConnector: Bool {
+        appConnector?.advertise == true
+    }
+
+    var autoUpdateCheck: Bool? { autoUpdate?.check }
+    var autoUpdateApply: Bool? { autoUpdate?.apply?.boolValue }
+
     var hasExitNode: Bool {
         if let id = exitNodeID, !id.isEmpty { return true }
         if let auto = autoExitNode, !auto.isEmpty { return true }
         guard let ip = exitNodeIP else { return false }
         return !ip.isEmpty && ip != "0.0.0.0" && ip != "::" && ip != "invalid IP"
+    }
+}
+
+enum ServeProtocol: String, CaseIterable, Equatable {
+    case https
+    case http
+    case tcp
+    case tlsTerminatedTCP = "tls-terminated-tcp"
+
+    var cliFlagName: String {
+        switch self {
+        case .https: return "--https"
+        case .http: return "--http"
+        case .tcp: return "--tcp"
+        case .tlsTerminatedTCP: return "--tls-terminated-tcp"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .https: return "HTTPS"
+        case .http: return "HTTP"
+        case .tcp: return "TCP"
+        case .tlsTerminatedTCP: return "TLS-Terminated TCP"
+        }
+    }
+
+    var supportsMountPath: Bool {
+        self == .https || self == .http
+    }
+
+    var allowedInFunnel: Bool {
+        self != .http
+    }
+}
+
+struct ServeTCPPortHandler: Decodable, Equatable {
+    let https: Bool?
+    let http: Bool?
+    let tcpForward: String?
+    let terminateTLS: String?
+    let proxyProtocol: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case https = "HTTPS", http = "HTTP", tcpForward = "TCPForward"
+        case terminateTLS = "TerminateTLS", proxyProtocol = "ProxyProtocol"
+    }
+}
+
+struct ServeHTTPHandler: Decodable, Equatable {
+    let path: String?
+    let proxy: String?
+    let text: String?
+    let redirect: String?
+
+    enum CodingKeys: String, CodingKey {
+        case path = "Path", proxy = "Proxy", text = "Text", redirect = "Redirect"
+    }
+
+    var targetDescription: String {
+        if let proxy, !proxy.isEmpty { return proxy }
+        if let path, !path.isEmpty { return path }
+        if let text, !text.isEmpty { return "text:\(text)" }
+        if let redirect, !redirect.isEmpty { return "redirect:\(redirect)" }
+        return "(configured)"
+    }
+}
+
+struct ServeWebServerConfig: Decodable, Equatable {
+    let handlers: [String: ServeHTTPHandler]?
+    enum CodingKeys: String, CodingKey { case handlers = "Handlers" }
+}
+
+struct ServeServiceConfig: Decodable, Equatable {
+    let tcp: [String: ServeTCPPortHandler]?
+    let web: [String: ServeWebServerConfig]?
+    let tun: Bool?
+    enum CodingKeys: String, CodingKey { case tcp = "TCP", web = "Web", tun = "Tun" }
+}
+
+struct ServeEntry: Equatable {
+    let protocolKind: ServeProtocol
+    let host: String
+    let port: UInt16
+    let mountPath: String?
+    let target: String
+    let isFunnel: Bool
+    let isForeground: Bool
+    let proxyProtocol: Int?
+    let serviceName: String?
+
+    var urlString: String {
+        let hostPart = host.isEmpty ? "localhost" : host
+        switch protocolKind {
+        case .https:
+            let portSuffix = port == 443 ? "" : ":\(port)"
+            let path = normalizedMountPath
+            return "https://\(hostPart)\(portSuffix)\(path)"
+        case .http:
+            let portSuffix = port == 80 ? "" : ":\(port)"
+            let path = normalizedMountPath
+            return "http://\(hostPart)\(portSuffix)\(path)"
+        case .tcp, .tlsTerminatedTCP:
+            return "\(hostPart):\(port)"
+        }
+    }
+
+    var browsableURL: URL? {
+        guard protocolKind == .https || protocolKind == .http, !host.isEmpty else { return nil }
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              url.host != nil else { return nil }
+        return url
+    }
+
+    var normalizedMountPath: String {
+        guard let mountPath, !mountPath.isEmpty else { return "/" }
+        return mountPath.hasPrefix("/") ? mountPath : "/\(mountPath)"
+    }
+
+    var menuTitle: String {
+        let scope = isFunnel ? "Funnel" : "Serve"
+        let fg = isForeground ? " · CLI" : ""
+        let svc = serviceName.map { " [\($0)]" } ?? ""
+        let pathPart = protocolKind.supportsMountPath ? normalizedMountPath : ""
+        return "[\(scope)\(fg)]\(svc) \(protocolKind.displayName) :\(port)\(pathPart) -> \(target)"
+    }
+
+    var turnOffArguments: [String] {
+        var args = [isFunnel ? "funnel" : "serve", "--yes"]
+        if let serviceName, !serviceName.isEmpty {
+            args.append("--service=\(serviceName)")
+        }
+        args.append("\(protocolKind.cliFlagName)=\(port)")
+        if protocolKind.supportsMountPath {
+            let path = normalizedMountPath
+            if path != "/" {
+                args.append("--set-path=\(path)")
+            }
+        }
+        args.append("off")
+        return args
+    }
+}
+
+struct ServeConfig: Decodable, Equatable {
+    let tcp: [String: ServeTCPPortHandler]?
+    let web: [String: ServeWebServerConfig]?
+    let allowFunnel: [String: Bool]?
+    let services: [String: ServeServiceConfig]?
+    let foreground: [String: ServeConfig]?
+
+    enum CodingKeys: String, CodingKey {
+        case tcp = "TCP", web = "Web", allowFunnel = "AllowFunnel"
+        case services = "Services", foreground = "Foreground"
+    }
+
+    func entries(defaultHost: String? = nil) -> [ServeEntry] {
+        var collected: [ServeEntry] = []
+        collectEntries(into: &collected, defaultHost: defaultHost, isForeground: false, serviceName: nil)
+        if let services {
+            for (svcName, svc) in services.sorted(by: { $0.key < $1.key }) {
+                let synthetic = ServeConfig(tcp: svc.tcp, web: svc.web, allowFunnel: nil, services: nil, foreground: nil)
+                synthetic.collectEntries(into: &collected, defaultHost: defaultHost, isForeground: false, serviceName: svcName)
+            }
+        }
+        if let foreground {
+            for (_, fgConfig) in foreground.sorted(by: { $0.key < $1.key }) {
+                fgConfig.collectEntries(into: &collected, defaultHost: defaultHost, isForeground: true, serviceName: nil)
+            }
+        }
+        return collected.sorted { lhs, rhs in
+            if lhs.isFunnel != rhs.isFunnel { return lhs.isFunnel }
+            if lhs.isForeground != rhs.isForeground { return !lhs.isForeground }
+            if lhs.port != rhs.port { return lhs.port < rhs.port }
+            if lhs.host != rhs.host { return lhs.host < rhs.host }
+            return (lhs.mountPath ?? "") < (rhs.mountPath ?? "")
+        }
+    }
+
+    var hasBackgroundEntries: Bool {
+        entries().contains { !$0.isForeground }
+    }
+
+    private func collectEntries(into list: inout [ServeEntry], defaultHost: String?,
+                                isForeground: Bool, serviceName: String?) {
+        let fallbackHost = (defaultHost ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let funnelMap = allowFunnel ?? [:]
+        var handledWebPorts = Set<UInt16>()
+
+        if let web {
+            for (hostPort, webCfg) in web.sorted(by: { $0.key < $1.key }) {
+                guard let (host, port) = Self.splitHostPort(hostPort) else { continue }
+                handledWebPorts.insert(port)
+                let tcpHandler = tcp?["\(port)"]
+                let proto: ServeProtocol = (tcpHandler?.http == true && tcpHandler?.https != true) ? .http : .https
+                let isFunnel = funnelMap[hostPort] == true
+                for (mount, handler) in (webCfg.handlers ?? [:]).sorted(by: { $0.key < $1.key }) {
+                    list.append(ServeEntry(
+                        protocolKind: proto,
+                        host: host.isEmpty ? fallbackHost : host,
+                        port: port,
+                        mountPath: mount,
+                        target: handler.targetDescription,
+                        isFunnel: isFunnel,
+                        isForeground: isForeground,
+                        proxyProtocol: nil,
+                        serviceName: serviceName
+                    ))
+                }
+            }
+        }
+
+        if let tcp {
+            for (portKey, handler) in tcp.sorted(by: { $0.key < $1.key }) {
+                guard let port = UInt16(portKey), let forward = handler.tcpForward, !forward.isEmpty else { continue }
+                if handledWebPorts.contains(port) { continue }
+                let terminateHost = (handler.terminateTLS ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                let proto: ServeProtocol = terminateHost.isEmpty ? .tcp : .tlsTerminatedTCP
+                let host = terminateHost.isEmpty ? fallbackHost : terminateHost
+                let hostPortKey = host.isEmpty ? ":\(port)" : "\(host):\(port)"
+                let isFunnel = funnelMap[hostPortKey] == true || funnelMap.contains { key, value in
+                    value && Self.splitHostPort(key)?.1 == port
+                }
+                list.append(ServeEntry(
+                    protocolKind: proto,
+                    host: host,
+                    port: port,
+                    mountPath: nil,
+                    target: forward,
+                    isFunnel: isFunnel,
+                    isForeground: isForeground,
+                    proxyProtocol: handler.proxyProtocol,
+                    serviceName: serviceName
+                ))
+            }
+        }
+    }
+
+    static func splitHostPort(_ raw: String) -> (String, UInt16)? {
+        guard let colon = raw.lastIndex(of: ":") else { return nil }
+        let portString = String(raw[raw.index(after: colon)...])
+        guard let port = UInt16(portString), port > 0 else { return nil }
+        let host = String(raw[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[] ."))
+        return (host, port)
+    }
+}
+
+enum ServeCommandError: LocalizedError, Equatable {
+    case invalidPort(String)
+    case unsupportedFunnelProtocol
+    case invalidFunnelPort
+    case invalidMountPath
+    case invalidTarget(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidPort(let text): return text
+        case .unsupportedFunnelProtocol: return "Tailscale Funnel does not support plain HTTP. Choose HTTPS, TCP, or TLS-Terminated TCP."
+        case .invalidFunnelPort: return "Tailscale Funnel only allows ports 443, 8443, or 10000."
+        case .invalidMountPath: return "Mount path must not contain spaces or control characters."
+        case .invalidTarget(let text): return text
+        }
+    }
+}
+
+enum ServeCommandBuilder {
+    static let funnelAllowedPorts: [UInt16] = [443, 8443, 10000]
+
+    static func buildStartArguments(funnel: Bool, protocolKind: ServeProtocol, port: UInt16,
+                                    mountPath: String?, target: String,
+                                    proxyProtocol: Int? = nil) throws -> [String] {
+        guard port > 0 else {
+            throw ServeCommandError.invalidPort("Port must be between 1 and 65535.")
+        }
+        if funnel {
+            guard protocolKind.allowedInFunnel else {
+                throw ServeCommandError.unsupportedFunnelProtocol
+            }
+            guard funnelAllowedPorts.contains(port) else {
+                throw ServeCommandError.invalidFunnelPort
+            }
+        }
+        let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else {
+            throw ServeCommandError.invalidTarget("Enter a local port, URL, file/folder path, or text:<value> target.")
+        }
+        if trimmedTarget.hasPrefix("-") {
+            throw ServeCommandError.invalidTarget("Target must not start with '-'.")
+        }
+        if trimmedTarget.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            throw ServeCommandError.invalidTarget("Target must not contain control characters.")
+        }
+
+        var args = [funnel ? "funnel" : "serve", "--bg", "--yes", "\(protocolKind.cliFlagName)=\(port)"]
+        if protocolKind.supportsMountPath, let rawMount = mountPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMount.isEmpty {
+            if rawMount.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) {
+                throw ServeCommandError.invalidMountPath
+            }
+            let normalized = rawMount.hasPrefix("/") ? rawMount : "/\(rawMount)"
+            if normalized != "/" {
+                args.append("--set-path=\(normalized)")
+            }
+        }
+        if !protocolKind.supportsMountPath, let proxyProtocol, (proxyProtocol == 1 || proxyProtocol == 2) {
+            args.append("--proxy-protocol=\(proxyProtocol)")
+        }
+        args.append(trimmedTarget)
+        return args
+    }
+
+    static func validateHostname(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        guard trimmed.count <= 63, !trimmed.hasPrefix("-"), !trimmed.hasSuffix("-") else { return nil }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return trimmed
+    }
+
+    static func validateNickname(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        guard trimmed.count <= 64, !trimmed.hasPrefix("-") else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return nil }
+        return trimmed
+    }
+
+    static func validateRelayPort(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        guard trimmed.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), UInt16(trimmed) != nil else { return nil }
+        return trimmed
+    }
+
+    static func validateSubnetRoutes(_ raw: String) -> [String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [] }
+        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var validated: [String] = []
+        for part in parts {
+            guard !part.isEmpty else { return nil }
+            let pieces = part.split(separator: "/", omittingEmptySubsequences: false)
+            guard pieces.count == 2 else { return nil }
+            let ipPart = String(pieces[0])
+            let prefixString = String(pieces[1])
+            guard let canonical = TailscaleNetworkHelpers.canonicalIP(ipPart),
+                  prefixString.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                  let prefix = Int(prefixString) else { return nil }
+            let maxPrefix = canonical.contains(":") ? 128 : 32
+            guard prefix >= 0 && prefix <= maxPrefix else { return nil }
+            validated.append("\(canonical)/\(prefix)")
+        }
+        return validated
     }
 }
 
@@ -1579,6 +2000,13 @@ final class TailscaleClient: Sendable {
     func currentProfile(cancellation: CancellationToken? = nil) throws -> TailscaleProfile? {
         let data = try request(path: "/localapi/v0/profiles/current", timeout: 5, cancellation: cancellation)
         return try decode(Optional<TailscaleProfile>.self, from: data, label: "current profile")
+    }
+
+    func serveConfig(cancellation: CancellationToken? = nil) throws -> ServeConfig {
+        let data = try request(path: "/localapi/v0/serve-config", timeout: 5, cancellation: cancellation)
+        if data.isEmpty { return ServeConfig(tcp: nil, web: nil, allowFunnel: nil, services: nil, foreground: nil) }
+        return try decode(Optional<ServeConfig>.self, from: data, label: "serve configuration")
+            ?? ServeConfig(tcp: nil, web: nil, allowFunnel: nil, services: nil, foreground: nil)
     }
 
     // Explicitly on-demand only; never invoked automatically in the background.
