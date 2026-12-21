@@ -1075,15 +1075,15 @@ private extension AppDelegate {
         updateIcon()
     }
 
+    private var routingHelperNeedsUpdate: Bool {
+        guard routingSnapshotIsFresh, let helperVersion = routingStatus?.helperVersion else { return false }
+        return helperVersion != RouteHelperLocation.helperVersion
+    }
+
     private var routingShortStatus: String {
         guard routingError == nil, let snapshot = routingStatus else { return "Setup" }
         if snapshot.phase == "conflict", routingSnapshotIsFresh { return "Conflict" }
-        if routingSnapshotIsFresh,
-           let helperVersion = snapshot.helperVersion,
-           let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-           helperVersion != appVersion {
-            return "Update"
-        }
+        if routingHelperNeedsUpdate { return "Update" }
         guard snapshot.enabled else { return "Disabled" }
         guard routingSnapshotIsFresh else { return "Checking" }
         switch snapshot.phase {
@@ -1107,9 +1107,8 @@ private extension AppDelegate {
         routingMenu.addItem(item(routingSummary))
         if let snapshot = routingStatus, routingSnapshotIsFresh {
             if let helperVersion = snapshot.helperVersion,
-               let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-               helperVersion != appVersion {
-                let updateItem = item("Helper Update Needed (v\(helperVersion) vs v\(appVersion))…", #selector(showRoutingHelperSetup))
+               helperVersion != RouteHelperLocation.helperVersion {
+                let updateItem = item("Helper Update Needed (v\(helperVersion) vs v\(RouteHelperLocation.helperVersion))…", #selector(showRoutingHelperSetup))
                 updateItem.toolTip = "Rerun install_route_helper.sh to update the installed privileged helper."
                 routingMenu.addItem(updateItem)
             }
@@ -1209,9 +1208,8 @@ private extension AppDelegate {
             lines.append("Managed routing enabled: \(snapshot.enabled ? "Yes" : "No")")
             lines.append("Helper version: \(snapshot.helperVersion ?? "Not reported")")
             if let helperVersion = snapshot.helperVersion,
-               let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-               helperVersion != appVersion {
-                lines.append("Version mismatch with Trayscale \(appVersion). Rerun install_route_helper.sh after updating the app.")
+               helperVersion != RouteHelperLocation.helperVersion {
+                lines.append("Helper version mismatch (installed v\(helperVersion), expected v\(RouteHelperLocation.helperVersion)). Rerun install_route_helper.sh to update the helper.")
             }
             lines.append("Daemon version: \(snapshot.daemonVersion ?? "Not observed")")
             lines.append("Tailscale interface: \(snapshot.tunnelInterface ?? "Not identified")")
@@ -1526,10 +1524,7 @@ private extension AppDelegate {
             var exitRootTitle = "Exit Node · \(exitName)"
             if routingSnapshotIsFresh && routingStatus?.phase == "conflict" {
                 exitRootTitle += " · Route Conflict"
-            } else if routingSnapshotIsFresh,
-                      let helperVersion = routingStatus?.helperVersion,
-                      let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                      helperVersion != appVersion {
+            } else if routingHelperNeedsUpdate {
                 exitRootTitle += " · Helper Update"
             }
             appendRoot(exitRootTitle, submenu: exitMenu, to: menu, symbol: "arrow.up.right.circle")

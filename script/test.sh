@@ -14,13 +14,17 @@ bash -n "$ROOT_DIR/script/install_route_helper.sh"
 bash -n "$ROOT_DIR/script/uninstall_route_helper.sh"
 printf '%s\n' 'PASS: shell syntax'
 INSTALLER_VER="$(awk '$1 == "plist_string" && $2 == "CFBundleShortVersionString" { print $3; exit }' "$ROOT_DIR/install.sh")"
-HELPER_VER="$(sed -n 's/.*RouteHelperStatus(helperVersion: "\([^"]*\)").*/\1/p' "$ROOT_DIR/TrayscaleRouteHelper.swift" | head -n 1)"
 APP_FALLBACK_VER="$(sed -n 's/.*CFBundleShortVersionString.*?? "\([^"]*\)".*/\1/p' "$ROOT_DIR/Trayscale.swift" | head -n 1)"
-if [ -z "$INSTALLER_VER" ] || [ "$INSTALLER_VER" != "$HELPER_VER" ] || [ "$INSTALLER_VER" != "$APP_FALLBACK_VER" ]; then
-    printf 'FAIL: version mismatch (install.sh=%s, helper=%s, app=%s)\n' "$INSTALLER_VER" "$HELPER_VER" "$APP_FALLBACK_VER" >&2
+HELPER_VER="$(sed -n 's/.*static let helperVersion = "\([^"]*\)".*/\1/p' "$ROOT_DIR/RouteHelperProtocol.swift" | head -n 1)"
+if [ -z "$INSTALLER_VER" ] || [ "$INSTALLER_VER" != "$APP_FALLBACK_VER" ]; then
+    printf 'FAIL: app version mismatch (install.sh=%s, app=%s)\n' "$INSTALLER_VER" "$APP_FALLBACK_VER" >&2
     exit 1
 fi
-printf 'PASS: version consistency (%s)\n' "$INSTALLER_VER"
+if [ -z "$HELPER_VER" ] || ! grep -Fq 'RouteHelperStatus(helperVersion: RouteHelperLocation.helperVersion)' "$ROOT_DIR/TrayscaleRouteHelper.swift"; then
+    printf 'FAIL: helper version must be defined in RouteHelperProtocol.swift and used by TrayscaleRouteHelper.swift (helper=%s)\n' "$HELPER_VER" >&2
+    exit 1
+fi
+printf 'PASS: version consistency (app=%s, helper=%s)\n' "$INSTALLER_VER" "$HELPER_VER"
 if command -v python3 >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     python3 - "$ROOT_DIR" <<'PY'
 import subprocess, sys

@@ -61,6 +61,10 @@ struct RouteHelperResponse: Codable {
 }
 
 enum RouteHelperLocation {
+    // Independent version for the privileged routing helper. Bump only when
+    // helper, route policy, or protocol behavior changes so UI-only app
+    // releases do not require reinstalling the root service.
+    static let helperVersion = "2.7.0"
     static let socketPath = "/var/run/trayscale-routing/control.sock"
     static let configPath = "/Library/Application Support/TrayscaleRouting/config.json"
     static let statePath = "/Library/Application Support/TrayscaleRouting/state.json"
