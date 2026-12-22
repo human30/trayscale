@@ -1,3 +1,15 @@
+# Trayscale v3.2.0 validation
+
+Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7. The release DMG was built on the same Mac.
+
+- `bash script/test.sh`, `bash install.sh --build-only` and `bash script/build_dmg.sh` passed. New checks cover saved files, folders, temporary files, image data, web addresses, restarts, renamed originals, a lost or damaged list, ZIP archives, the menus and removal.
+- The app's send code ran against live device status with a stand-in for `tailscale file cp`, so nothing was sent. Files stayed in the drawer after a failed and a cancelled transfer, only the files from that drop left it after a successful one, and originals were unchanged.
+- The drawer window was rendered in Light and Dark mode with a missing file, a folder, images and a long name.
+
+Not exercised: drops from real browsers and the screenshot preview, receiving a promised file (macOS allows it only during a real drag), dragging files out of the drawer window, and sending drawer files to a physical device.
+
+---
+
 # Trayscale v3.1.0 validation
 
 Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7. The release DMG was built and tested on the same Mac.

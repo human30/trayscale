@@ -181,7 +181,7 @@ class InstallerTest(unittest.TestCase):
         self.installer = self.project / "install.sh"
         self.installer.write_text(text)
         self.installer.chmod(0o755)
-        for name in ("Trayscale.swift", "TrayscaleCore.swift", "RoutePolicy.swift", "RouteHelperProtocol.swift", "RouteHelperClient.swift", "TrayscaleRouteHelper.swift"):
+        for name in ("Trayscale.swift", "TrayscaleCore.swift", "FileDrawer.swift", "RoutePolicy.swift", "RouteHelperProtocol.swift", "RouteHelperClient.swift", "TrayscaleRouteHelper.swift"):
             (self.project / name).write_text("// mock compiler fixture\n")
         (self.project / "script").mkdir()
         for name in ("install_route_helper.sh", "uninstall_route_helper.sh"):
@@ -234,8 +234,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(info["TSTailscaleBinary"], str(self.cli))
         self.assertEqual(info["TSSocketPath"], str(self.good_socket))
         self.assertEqual(info["CFBundleIdentifier"], BUNDLE_ID)
-        self.assertEqual(info["CFBundleShortVersionString"], "3.1.0")
-        self.assertEqual(info["CFBundleVersion"], "3.1.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "3.2.0")
+        self.assertEqual(info["CFBundleVersion"], "3.2.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "13.0")
         self.assertTrue(info["LSUIElement"])
         compile_args = next(args for args in self.calls("xcrun") if "-o" in args)
@@ -256,6 +256,7 @@ class InstallerTest(unittest.TestCase):
         compiles = [args for args in self.calls("xcrun") if "-o" in args]
         self.assertEqual(len(compiles), 2)
         self.assertIn(str(self.project / "RouteHelperClient.swift"), compiles[0])
+        self.assertIn(str(self.project / "FileDrawer.swift"), compiles[0])
         self.assertIn(str(self.project / "RoutePolicy.swift"), compiles[1])
         self.assertIn(str(self.project / "TrayscaleRouteHelper.swift"), compiles[1])
         verifications = [args[-1] for args in self.calls("codesign") if "--verify" in args]

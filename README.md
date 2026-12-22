@@ -1,4 +1,4 @@
-# Trayscale 3.1.0
+# Trayscale 3.2.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,14 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 3.2.0
+
+- **File Drawer** — Everything dropped on the menu bar icon goes into the File Drawer first, so closing the menu or a failed transfer no longer loses the selection. Choose a device to send right away, or collect files from different places and send them together. It also works without Taildrop as a place to keep files and drag them out later.
+- **Drawer access** — While the drawer holds something, it is the first row in the menu and the icon shows the number of files. The row is hidden when the drawer is empty.
+- **More kinds of drops** — Images and other content that is not saved as a file yet can be dropped too. Folders are sent as ZIP archives.
+
+The routing helper is unchanged and does not need an update.
 
 ## What's new in 3.1.0
 
@@ -178,11 +186,18 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 - **Account**: switch, add, rename, re-authenticate, log out of or remove accounts, and open the Tailscale Admin Console. Health warnings appear at the top level when `tailscaled` reports them.
 
 ### Sending Files (Taildrop)
-- Drag and drop files from Finder onto the menu bar icon, or choose a device under **Taildrop**.
+- Drag and drop files or folders onto the menu bar icon, or choose a device under **Taildrop**.
 - Lists devices owned by your account (online peers first) and respects `TaildropTarget` availability reasons.
-- Excludes folders (suggests zipping), symlinks, and unreadable/non-regular files while sending valid files in mixed drops.
+- Files chosen under **Taildrop** exclude folders, symlinks and unreadable or non-regular files, and valid files in the same selection are still sent. Folders dropped on the icon or sent from the File Drawer are sent as ZIP archives.
 - Supports IPv6 targets (`[IPv6]:`) and passes paths as individual arguments after `--` (never via shell interpolation).
 - Up to 3 concurrent sends, each cancellable from the menu.
+
+### File Drawer
+- A drop on the icon is stored first, then a menu offers devices, **Send Entire Drawer**, **Keep in File Drawer** and **Don't Keep**. Closing the menu keeps the files. Hold Option while dropping to skip the menu.
+- After a successful send from that menu, the files from that drop leave the drawer. They stay if the transfer fails or is cancelled. Files sent from the drawer itself stay until you remove them.
+- Click **File Drawer** in the menu to open its window. Drop files into it, drag one or all of them out, preview them with Space, or remove them with Delete. Dragging out always copies.
+- Saved files are remembered by location and are never moved or deleted. A file that is gone is dimmed. Content without a lasting file, such as an image from a browser or a file in a temporary folder, is copied to `~/Library/Application Support/Trayscale/File Drawer/`. Removing such a copy moves it to the Trash; a successful direct send deletes it.
+- A dropped web address is not downloaded. Save the item as a file first.
 
 ### Receiving Files (Taildrop)
 - Auto-receive is enabled by default and can be toggled in the menu (persisted in `UserDefaults`).
@@ -224,6 +239,7 @@ Open **Settings → Installation Info…**, or **Check Connection & Permissions�
 |---|---|
 | `Trayscale.swift` | AppKit menu bar UI, drag-and-drop, preferences, notifications, transfer state |
 | `TrayscaleCore.swift` | Models, Unix-socket LocalAPI client, NDJSON bus stream decoder, bounded subprocess executor |
+| `FileDrawer.swift` | File Drawer storage, dropped content, and its window |
 | `RouteHelperClient.swift`, `RouteHelperProtocol.swift` | Bounded local helper protocol, peer checks, and menu-app requests |
 | `RoutePolicy.swift` | Pure route planning, ownership rules, and crash-recovery policy |
 | `TrayscaleRouteHelper.swift` | Privileged OS adapter, current-network observation, route reconciliation, and root-owned journal |

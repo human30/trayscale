@@ -89,7 +89,7 @@ for arch in arm64 x86_64; do
     /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
         -sdk "$SDK_PATH" -target "${arch}-apple-macosx13.0" \
         -framework Cocoa -framework UserNotifications \
-        "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" \
+        "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/FileDrawer.swift" \
         "$ROOT_DIR/RouteHelperProtocol.swift" "$ROOT_DIR/RouteHelperClient.swift" \
         -o "$WORK_DIR/bin/Trayscale.${arch}"
 
