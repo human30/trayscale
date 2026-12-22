@@ -1375,6 +1375,85 @@ struct DriveShare: Decodable, Equatable {
     let path: String?
 }
 
+struct RemoteDriveShare: Equatable {
+    let name: String
+    let address: String
+}
+
+struct RemoteDriveMachine: Equatable {
+    let name: String
+    let shares: [RemoteDriveShare]
+    let failed: Bool
+}
+
+struct RemoteDriveListing: Equatable {
+    let tailnet: String?
+    let machines: [RemoteDriveMachine]
+}
+
+// Taildrive presents the tailnet as WebDAV folders: /tailnet/device/share.
+enum TaildriveListing {
+    static let baseAddress = "http://100.100.100.100:8080"
+
+    static func address(_ components: [String]) -> String? {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        var path = ""
+        for component in components {
+            guard !component.isEmpty, component != ".", component != "..",
+                  let encoded = component.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+            path += "/" + encoded
+        }
+        return baseAddress + path
+    }
+
+    // Names of the folders directly inside `parent`. Names come from other devices,
+    // so addresses are rebuilt from them instead of trusting a returned link.
+    static func children(of parent: [String], in xml: Data) throws -> [String] {
+        let reader = HrefReader()
+        let parser = XMLParser(data: xml)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = reader
+        guard parser.parse(), reader.sawMultistatus else {
+            throw TailscaleClientError.invalidResponse("Taildrive returned an unreadable folder list.")
+        }
+        var names: [String] = []
+        for href in reader.hrefs {
+            // Split before decoding so an encoded slash cannot add a path level.
+            let raw = (URLComponents(string: href)?.percentEncodedPath ?? "").split(separator: "/").map(String.init)
+            let parts = raw.compactMap(\.removingPercentEncoding)
+            guard parts.count == raw.count, parts.count == parent.count + 1, Array(parts.dropLast()) == parent,
+                  let name = parts.last, name != ".", name != "..", !name.contains("/"),
+                  !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+                  !names.contains(name) else { continue }
+            names.append(name)
+        }
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private final class HrefReader: NSObject, XMLParserDelegate {
+        var hrefs: [String] = []
+        var sawMultistatus = false
+        private var text: String?
+
+        func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String]) {
+            guard namespaceURI == "DAV:" else { return }
+            if element == "multistatus" { sawMultistatus = true }
+            if element == "href" { text = "" }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) { text?.append(string) }
+
+        func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
+            guard namespaceURI == "DAV:", element == "href", let text else { return }
+            hrefs.append(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            self.text = nil
+        }
+    }
+}
+
 struct PingResult: Decodable {
     let ip: String?
     let nodeIP: String?
@@ -2067,6 +2146,43 @@ final class TailscaleClient: Sendable {
     func driveShares(cancellation: CancellationToken? = nil) throws -> [DriveShare] {
         let data = try request(path: "/localapi/v0/drive/shares", timeout: 5, cancellation: cancellation)
         return try decode(Optional<[DriveShare]>.self, from: data, label: "shared folders") ?? []
+    }
+
+    // Lists folders other devices share with this Mac. tailscaled includes only
+    // online devices whose policy allows access, and only folders it may open.
+    func remoteDrives() throws -> RemoteDriveListing {
+        var machines: [RemoteDriveMachine] = []
+        let tailnets = try driveFolders(in: [])
+        for tailnet in tailnets {
+            let names = try driveFolders(in: [tailnet])
+            var results = [RemoteDriveMachine?](repeating: nil, count: names.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: names.count) { index in
+                // One slow or unreachable device must not hide the others.
+                let folders = try? driveFolders(in: [tailnet, names[index]])
+                let shares = (folders ?? []).compactMap { folder in
+                    TaildriveListing.address([tailnet, names[index], folder]).map { RemoteDriveShare(name: folder, address: $0) }
+                }
+                lock.lock()
+                results[index] = RemoteDriveMachine(name: names[index], shares: shares, failed: folders == nil)
+                lock.unlock()
+            }
+            machines += results.compactMap { $0 }
+        }
+        return RemoteDriveListing(tailnet: tailnets.count == 1 ? tailnets[0] : nil, machines: machines)
+    }
+
+    private func driveFolders(in path: [String]) throws -> [String] {
+        guard let address = path.isEmpty ? TaildriveListing.baseAddress : TaildriveListing.address(path) else { return [] }
+        let result = executor.run(executable: "/usr/bin/curl", arguments: [
+            "-q", "--silent", "--show-error", "--fail", "--noproxy", "*", "--proto", "=http",
+            "--connect-timeout", "3", "--max-time", "6", "--max-filesize", "1048576",
+            "--request", "PROPFIND", "--header", "Depth: 1", "--", address + "/"
+        ], timeout: 8)
+        guard result.succeeded, !result.outputTruncated else {
+            throw TailscaleClientError.invalidResponse("Taildrive did not respond. Check that your tailnet policy allows this Mac to use it.")
+        }
+        return try TaildriveListing.children(of: path, in: Data(result.stdout.utf8))
     }
 
     func suggestExitNode(cancellation: CancellationToken? = nil) throws -> ExitNodeSuggestion {

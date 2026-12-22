@@ -12,7 +12,8 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 
 ## Unreleased
 
-- The **Files** menu is now named **Taildrop**.
+- **Taildrop** and **Taildrive** are now separate menus, replacing **Files**.
+- **Taildrive** also lists folders that other devices share with this Mac. Click one to copy its address.
 
 ## What's new in 3.0.0
 
@@ -186,7 +187,9 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
 
 ### Shared Folders (Taildrive)
-- **Taildrop → Shared Folders** lists, adds, renames and removes folders shared with your tailnet. Your tailnet policy must allow this Mac to share folders, and it decides who can open them. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
+- **Taildrive** shows folders that other online devices share with this Mac, grouped by device. Click a folder to copy its address, then paste it in Finder under **Go → Connect to Server**. The list is checked when you open the menu, at most once every 30 seconds.
+- Folders shared by this Mac are listed below. Click one to copy the address for your other devices, or use its submenu to rename it or stop sharing.
+- Your tailnet policy must allow this Mac to share or open folders, and it decides who can open each one. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
 
 ### Connection & Exit Nodes
 
