@@ -1,4 +1,4 @@
-# Trayscale 2.7.0
+# Trayscale 2.8.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,14 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 2.8.0
+
+- **Serve & Funnel** — Create, open, copy, turn off or reset Serve and Funnel endpoints from the menu. Making an endpoint public asks for confirmation. If your tailnet has not enabled the feature, Trayscale links to the approval page instead of reporting that the endpoint started.
+- **More Tailscale settings** — Change Shields Up, Tailscale SSH, subnet routes, hostname, updates and other preferences without Terminal. Adding an account now warns that the current tailnet will disconnect.
+- **Current status when the menu opens** — The menu waits up to 150 ms for a refresh before opening, then applies later results while no item is highlighted.
+- **Prevent Sleep** — The setting stays on after Trayscale quits, so quitting now offers to turn it off. Trayscale also checks the current value first and skips the administrator prompt when nothing needs to change.
+- **Routing helper uninstall** — Reinstalling the helper now starts with managed routing disabled. The helper itself is unchanged and does not need an update.
 
 ## What's new in 2.7.0
 
@@ -144,7 +152,8 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 - Native 3×3 dot-matrix menu bar template icon (automatically adapts to macOS Light/Dark mode and shows Connected, Disconnected, Exit Node, Warning, and Taildrop Drop states) plus a bundled `AppIcon.icns` application icon.
 - **This Device** submenu: view and copy Tailscale IPv4, Tailscale IPv6, MagicDNS, STUN-observed Public IP, home DERP region, and run an on-demand **Verify Egress IP…** check.
 - **Network Devices** list grouped into My Devices and Other Devices (online first) with OS, Direct vs DERP status, traffic counters, one-click copy (IPv4, IPv6, MagicDNS, Public IP), live LocalAPI **Ping** (latency + Direct/DERP path), **Open SSH in Terminal…**, and direct Taildrop send.
-- **Tailscale Settings & Accounts**: toggle `--accept-routes` and `--accept-dns`, switch Tailnet profiles (`tailscale switch`), inspect `tailscaled` Health warnings, and jump to the Tailscale Admin Console.
+- **Serve & Funnel**: inspect live Tailscale Serve and Funnel endpoints directly via LocalAPI (`/localapi/v0/serve-config`), open HTTP/HTTPS endpoints in your browser, copy URLs/targets, turn off individual endpoints, reset all background configs, or create new background **Serve** (HTTPS, HTTP, TCP, TLS-Terminated TCP) and **Funnel** (ports 443, 8443, 10000) endpoints with a native macOS dialog (including file/folder browsing and PROXY protocol support).
+- **Tailscale Settings & Accounts**: configure Tailscale without the terminal — toggle `--accept-routes`, `--accept-dns`, **Shields Up**, **Tailscale SSH Server**, **Web Client (Port 5252)** with quick launch, **Advertise as App Connector**, **Report Device Posture**, **Update Check**, and **Auto-Update**; edit **Advertised Subnet Routes**, **Device Hostname**, **Account Nickname**, and **Peer Relay Server Port**; plus **Force Re-authenticate**, **Add Another Account**, **Log Out**, switch Tailnet profiles (`tailscale switch`), inspect `tailscaled` Health warnings, and jump to the Tailscale Admin Console.
 
 ### Sending Files (Taildrop)
 - Drag and drop files from Finder onto the menu bar icon, or choose **Send Files via Taildrop** from the menu.

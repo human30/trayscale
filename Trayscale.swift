@@ -308,7 +308,7 @@ enum ExitClearPlan: Equatable {
 private enum ControlOutcome {
     case alreadyClear
     case needsRecovery
-    case completed(CommandResult, RouteHelperResponse?, String?)
+    case completed(CommandResult, RouteHelperResponse?, String?, endpointConfirmed: Bool?)
 }
 
 extension EgressCheckResult {
@@ -499,6 +499,174 @@ private final class StatusBarDropView: NSView {
     }
 }
 
+final class ServeEntryBox: NSObject {
+    let entry: ServeEntry
+    init(_ entry: ServeEntry) { self.entry = entry }
+}
+
+@MainActor
+final class ServeEditorController: NSObject {
+    let container: NSView
+    let modePopup: NSPopUpButton
+    let protocolPopup: NSPopUpButton
+    let portField: NSTextField
+    let funnelPortPopup: NSPopUpButton
+    let mountPathLabel: NSTextField
+    let mountPathField: NSTextField
+    let proxyProtocolLabel: NSTextField
+    let proxyProtocolPopup: NSPopUpButton
+    let targetField: NSTextField
+    let browseButton: NSButton
+
+    init(initialFunnel: Bool) {
+        container = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+
+        func makeLabel(_ text: String, y: CGFloat) -> NSTextField {
+            let label = NSTextField(labelWithString: text)
+            label.frame = NSRect(x: 0, y: y, width: 118, height: 22)
+            label.alignment = .right
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            return label
+        }
+
+        modePopup = NSPopUpButton(frame: NSRect(x: 126, y: 192, width: 294, height: 24), pullsDown: false)
+        modePopup.addItems(withTitles: ["Tailnet Serve (Private)", "Tailscale Funnel (Public Internet)"])
+        modePopup.selectItem(at: initialFunnel ? 1 : 0)
+
+        protocolPopup = NSPopUpButton(frame: NSRect(x: 126, y: 158, width: 294, height: 24), pullsDown: false)
+
+        portField = NSTextField(frame: NSRect(x: 126, y: 124, width: 120, height: 22))
+        portField.stringValue = "443"
+        portField.placeholderString = "443"
+
+        funnelPortPopup = NSPopUpButton(frame: NSRect(x: 126, y: 123, width: 120, height: 24), pullsDown: false)
+        funnelPortPopup.addItems(withTitles: ServeCommandBuilder.funnelAllowedPorts.map { String($0) })
+        funnelPortPopup.selectItem(at: 0)
+
+        mountPathLabel = makeLabel("Mount Path:", y: 90)
+        mountPathField = NSTextField(frame: NSRect(x: 126, y: 90, width: 294, height: 22))
+        mountPathField.stringValue = "/"
+        mountPathField.placeholderString = "/ or /api"
+
+        proxyProtocolLabel = makeLabel("PROXY Protocol:", y: 90)
+        proxyProtocolPopup = NSPopUpButton(frame: NSRect(x: 126, y: 89, width: 180, height: 24), pullsDown: false)
+        proxyProtocolPopup.addItems(withTitles: ["Off", "Version 1", "Version 2"])
+
+        targetField = NSTextField(frame: NSRect(x: 126, y: 54, width: 214, height: 22))
+        targetField.placeholderString = "3000, http://127.0.0.1:3000, or /path"
+
+        browseButton = NSButton(title: "Browse…", target: nil, action: nil)
+        browseButton.bezelStyle = .rounded
+        browseButton.frame = NSRect(x: 344, y: 51, width: 76, height: 28)
+
+        let hint = NSTextField(wrappingLabelWithString: "Target can be a local port (3000), URL (http://127.0.0.1:3000 or https+insecure://localhost:8443), file/folder path, or text:<value>. Runs in background (--bg --yes).")
+        hint.frame = NSRect(x: 10, y: 4, width: 410, height: 40)
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+
+        super.init()
+
+        container.addSubview(makeLabel("Exposure:", y: 193))
+        container.addSubview(modePopup)
+        container.addSubview(makeLabel("Protocol:", y: 159))
+        container.addSubview(protocolPopup)
+        container.addSubview(makeLabel("External Port:", y: 125))
+        container.addSubview(portField)
+        container.addSubview(funnelPortPopup)
+        container.addSubview(mountPathLabel)
+        container.addSubview(mountPathField)
+        container.addSubview(proxyProtocolLabel)
+        container.addSubview(proxyProtocolPopup)
+        container.addSubview(makeLabel("Local Target:", y: 55))
+        container.addSubview(targetField)
+        container.addSubview(browseButton)
+        container.addSubview(hint)
+
+        modePopup.target = self
+        modePopup.action = #selector(modeChanged)
+        protocolPopup.target = self
+        protocolPopup.action = #selector(protocolChanged)
+        browseButton.target = self
+        browseButton.action = #selector(browseTarget)
+
+        rebuildProtocolMenu(keeping: .https)
+        syncFieldVisibility()
+    }
+
+    var isFunnel: Bool { modePopup.indexOfSelectedItem == 1 }
+
+    var selectedProtocol: ServeProtocol {
+        let title = protocolPopup.titleOfSelectedItem ?? "HTTPS"
+        return ServeProtocol.allCases.first { $0.displayName == title } ?? .https
+    }
+
+    var selectedPort: UInt16? {
+        if isFunnel {
+            return UInt16(funnelPortPopup.titleOfSelectedItem ?? "")
+        }
+        return UInt16(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    var selectedProxyProtocol: Int? {
+        let idx = proxyProtocolPopup.indexOfSelectedItem
+        return idx > 0 ? idx : nil
+    }
+
+    private func rebuildProtocolMenu(keeping previous: ServeProtocol) {
+        let allowed = ServeProtocol.allCases.filter { !isFunnel || $0.allowedInFunnel }
+        protocolPopup.removeAllItems()
+        protocolPopup.addItems(withTitles: allowed.map(\.displayName))
+        if let match = allowed.first(where: { $0 == previous }) {
+            protocolPopup.selectItem(withTitle: match.displayName)
+        } else {
+            protocolPopup.selectItem(at: 0)
+        }
+    }
+
+    private func syncFieldVisibility() {
+        let funnel = isFunnel
+        let proto = selectedProtocol
+        portField.isHidden = funnel
+        funnelPortPopup.isHidden = !funnel
+        let isWeb = proto.supportsMountPath
+        mountPathLabel.isHidden = !isWeb
+        mountPathField.isHidden = !isWeb
+        proxyProtocolLabel.isHidden = isWeb
+        proxyProtocolPopup.isHidden = isWeb
+        browseButton.isEnabled = isWeb
+        if !funnel && portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            portField.stringValue = proto == .http ? "80" : "443"
+        }
+    }
+
+    @objc private func modeChanged() {
+        let previous = selectedProtocol
+        rebuildProtocolMenu(keeping: previous)
+        syncFieldVisibility()
+    }
+
+    @objc private func protocolChanged() {
+        if !isFunnel {
+            let current = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if selectedProtocol == .http && current == "443" { portField.stringValue = "80" }
+            else if selectedProtocol == .https && current == "80" { portField.stringValue = "443" }
+        }
+        syncFieldVisibility()
+    }
+
+    @objc private func browseTarget() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose File or Folder to Serve"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            targetField.stringValue = url.path
+        }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logger = Logger(subsystem: "local.trayscale.app", category: "application")
@@ -553,6 +721,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var currentProfileID: String?
     private var profileRefresh = StatusRefreshQueue()
     private var lastProfileRefresh: TimeInterval?
+    private var serveConfig: ServeConfig?
+    private var serveError: String?
+    private var serveRefresh = StatusRefreshQueue()
+    private var lastServeRefresh: TimeInterval?
     private var pingCache: [String: (summary: String, date: Date)] = [:]
     private var pingInFlight: [String: CancellationToken] = [:]
     private var egressToken: CancellationToken?
@@ -568,7 +740,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sleepRefreshInFlight = false
     private var sleepToggleInFlight = false
     private var sleepStateGeneration = 0
-    private weak var sleepMenuItem: NSMenuItem?
+    private var menuOpenPending = false
+    private var openMenuNeedsUpdate = false
     private var periodicRefreshWork: DispatchWorkItem?
     private var routingPollWork: DispatchWorkItem?
     private var routingStatus: RouteHelperStatus? {
@@ -879,6 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     else if let url = state.authURL, !url.isEmpty { self.updateAuthURL(url) }
                     if changed { self.resetProfileState() }
                     self.refreshProfiles()
+                    self.refreshServeConfig()
                 case .failure(let error):
                     self.status = nil
                     self.daemonReachable = false
@@ -900,6 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 else { self.stopInboxWait() }
                 self.updateIcon()
                 self.schedulePeriodicRefresh()
+                self.updateOpenMainMenu()
                 completions.forEach { $0() }
             }
         }
@@ -913,6 +1088,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastProfileRefresh = nil
         profiles = []
         currentProfileID = nil
+        serveRefresh.invalidate()
+        lastServeRefresh = nil
+        serveConfig = nil
+        serveError = nil
         pingCache.removeAll()
         stopInboxWait()
     }
@@ -943,6 +1122,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if case .success(let current) = currentResult {
                     self.currentProfileID = current?.id
                 }
+                self.updateOpenMainMenu()
+            }
+        }
+    }
+
+    private func refreshServeConfig(force: Bool = false) {
+        // A forced read must not settle for a response that predates the change.
+        if force { serveRefresh.invalidate() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = lastServeRefresh, now - last < 30 { return }
+        guard daemonReachable, running, !sleeping, serveRefresh.begin() else { return }
+        lastServeRefresh = now
+        let currentClient = client!
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { try currentClient.serveConfig() }
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                guard self.serveRefresh.finish() != nil else {
+                    self.refreshServeConfig(force: true)
+                    return
+                }
+                switch result {
+                case .success(let config):
+                    self.serveConfig = config
+                    self.serveError = nil
+                case .failure(let error):
+                    self.serveError = error.localizedDescription
+                    self.lastServeRefresh = nil
+                }
+                self.updateOpenMainMenu()
             }
         }
     }
@@ -1058,6 +1267,7 @@ private extension AppDelegate {
                         // route flags as current when the service is unavailable.
                         self.updateIcon()
                     }
+                    self.updateOpenMainMenu()
                 }
                 self.scheduleNextRoutingPoll()
             }
@@ -1280,10 +1490,55 @@ private extension AppDelegate {
     }
 
     @objc func openMainMenu() {
-        refreshStatus()
+        guard openMenu == nil, !menuOpenPending else { return }
+        menuOpenPending = true
+        // A healthy daemon answers within milliseconds. Wait briefly so the menu
+        // opens with current state, but never let a slow daemon hold it back.
+        refreshStatus { [weak self] in self?.queueMainMenu() }
         refreshSleepPrevention()
         refreshRoutingHelper(force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.queueMainMenu() }
+    }
+
+    private func queueMainMenu() {
+        guard menuOpenPending else { return }
+        menuOpenPending = false
+        // Menu tracking started inside a main-queue block would stall that queue,
+        // and every refresh with it, until the menu closes. Start from the run loop.
+        perform(#selector(showMainMenu), with: nil, afterDelay: 0, inModes: [.common])
+    }
+
+    @objc func showMainMenu() {
+        guard !terminating else { return }
         presentMenu(mainMenu)
+    }
+
+    // Apply late results to a menu that is already open. While the pointer or
+    // keyboard is on an item, wait: moving rows then could redirect a click.
+    func updateOpenMainMenu(highlighted: Bool? = nil) {
+        guard openMenu === mainMenu else { return }
+        guard !(highlighted ?? (mainMenu.highlightedItem != nil)) else {
+            openMenuNeedsUpdate = true
+            return
+        }
+        openMenuNeedsUpdate = false
+        let fresh = NSMenu()
+        fresh.autoenablesItems = false
+        populateMainMenu(fresh)
+        guard Self.menuSignature(fresh) != Self.menuSignature(mainMenu) else { return }
+        let items = fresh.items
+        fresh.removeAllItems()
+        mainMenu.removeAllItems()
+        items.forEach { mainMenu.addItem($0) }
+    }
+
+    private static func menuSignature(_ menu: NSMenu) -> [String] {
+        menu.items.flatMap { entry -> [String] in
+            let line = "\(entry.title)|\(entry.state.rawValue)|\(entry.isEnabled)|\(entry.toolTip ?? "")"
+            // Device submenus are filled on demand, so compare only their rows.
+            guard let submenu = entry.submenu, !(submenu is DeviceMenu) else { return [line] }
+            return [line, "{"] + menuSignature(submenu) + ["}"]
+        }
     }
 
     func refreshSleepPrevention() {
@@ -1302,69 +1557,83 @@ private extension AppDelegate {
                 if self.preventSleepEnabled != parsed {
                     self.preventSleepEnabled = parsed
                     self.updateIcon()
-                    if self.openMenu === self.mainMenu, let sleepItem = self.sleepMenuItem {
-                        sleepItem.state = parsed ? .on : .off
-                        sleepItem.image = TrayscaleIcons.symbol(parsed ? "cup.and.saucer.fill" : "cup.and.saucer")
-                    }
+                    self.updateOpenMainMenu()
                 }
             }
         }
     }
 
-    @objc func toggleSleepPrevention() {
+    @objc func toggleSleepPrevention() { setSleepPrevention(!preventSleepEnabled) }
+
+    func setSleepPrevention(_ target: Bool, completion: ((Bool) -> Void)? = nil) {
         guard !terminating, !sleeping, !sleepToggleInFlight else { return }
-        let target = !preventSleepEnabled
         let value = target ? "1" : "0"
         sleepToggleInFlight = true
         sleepStateGeneration += 1
         updateIcon()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var cmdResult = ProcessExecutor.shared.run(
-                executable: "/usr/bin/sudo",
-                arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value],
-                timeout: 5
-            )
-            if !cmdResult.succeeded && !cmdResult.cancelled {
-                let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
-                cmdResult = ProcessExecutor.shared.run(
-                    executable: "/usr/bin/osascript",
-                    arguments: ["-e", script],
-                    timeout: 120
+            func readState() -> Bool? {
+                let result = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
+                return result.succeeded ? SleepPreventionParser.parseSleepDisabled(from: result.stdout) : nil
+            }
+            // Another app may have changed the setting since the last refresh.
+            // Do not ask for administrator access when nothing needs to change.
+            let alreadySet = readState() == target
+            var cmdResult: CommandResult?
+            var observed: Bool? = alreadySet ? target : nil
+            if !alreadySet {
+                var result = ProcessExecutor.shared.run(
+                    executable: "/usr/bin/sudo",
+                    arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value],
+                    timeout: 5
                 )
+                if !result.succeeded && !result.cancelled {
+                    let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
+                    result = ProcessExecutor.shared.run(
+                        executable: "/usr/bin/osascript",
+                        arguments: ["-e", script],
+                        timeout: 120
+                    )
+                }
+                if !result.cancelled { observed = readState() }
+                cmdResult = result
             }
-            let observed: Bool?
-            if !cmdResult.cancelled {
-                let verify = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
-                observed = verify.succeeded ? SleepPreventionParser.parseSleepDisabled(from: verify.stdout) : nil
-            } else {
-                observed = nil
-            }
+            let finalResult = cmdResult
+            let finalState = observed
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.sleepToggleInFlight = false
-                if let observed {
-                    self.preventSleepEnabled = observed
-                } else if cmdResult.succeeded {
+                let succeeded = finalResult?.succeeded ?? true
+                if let finalState {
+                    self.preventSleepEnabled = finalState
+                } else if succeeded {
                     self.preventSleepEnabled = target
                 }
                 self.updateIcon()
-                if !cmdResult.succeeded {
-                    let errText = cmdResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cmdResult.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
+                self.updateOpenMainMenu()
+                if let result = finalResult, !result.succeeded {
+                    let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !result.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
                         let detail: String
-                        if cmdResult.timedOut {
+                        if result.timedOut {
                             detail = "Timed out waiting for administrator authorization."
                         } else if !errText.isEmpty {
                             detail = errText
                         } else {
-                            detail = "pmset exited with status \(cmdResult.exitCode)."
+                            detail = "pmset exited with status \(result.exitCode)."
                         }
                         self.notify("Sleep Prevention Failed", detail)
                     }
-                } else if let observed, observed != target {
+                } else if let finalState, finalState != target {
                     self.notify("Sleep Prevention Unchanged",
-                                "macOS still reports SleepDisabled=\(observed ? 1 : 0) after running pmset.")
+                                "macOS still reports SleepDisabled=\(finalState ? 1 : 0) after running pmset.")
+                } else if target {
+                    self.notify("Prevent Sleep Is On",
+                                "This Mac stays awake with the lid closed, even after Trayscale quits, until you turn it off.")
+                } else if alreadySet {
+                    self.notify("Prevent Sleep Is Off", "The setting had already been turned off outside Trayscale.")
                 }
+                completion?(succeeded && self.preventSleepEnabled == target)
             }
         }
     }
@@ -1415,8 +1684,7 @@ private extension AppDelegate {
                              #selector(toggleSleepPrevention), enabled: !sleepToggleInFlight,
                              symbol: preventSleepEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
         sleepItem.state = preventSleepEnabled ? .on : .off
-        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Right-click the menu bar icon to toggle."
-        sleepMenuItem = sleepItem
+        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Stays on after Trayscale quits. Right-click the menu bar icon to toggle."
         menu.addItem(sleepItem)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
@@ -1528,6 +1796,7 @@ private extension AppDelegate {
                 exitRootTitle += " · Helper Update"
             }
             appendRoot(exitRootTitle, submenu: exitMenu, to: menu, symbol: "arrow.up.right.circle")
+            appendServeAndFunnelMenu(to: menu)
             menu.addItem(.separator())
 
             let sendMenu = NSMenu()
@@ -1719,10 +1988,109 @@ private extension AppDelegate {
         }
     }
 
+    func appendServeAndFunnelMenu(to menu: NSMenu) {
+        let serveMenu = NSMenu()
+        serveMenu.autoenablesItems = false
+        let busy = controlToken != nil || routingCommandInFlight
+        let defaultHost = status?.selfNode?.magicDNSName
+        let entries = serveConfig?.entries(defaultHost: defaultHost) ?? []
+        let funnelEntries = entries.filter { $0.isFunnel }
+        let tailnetEntries = entries.filter { !$0.isFunnel }
+
+        if let serveError {
+            let errItem = item("Unable to load Serve status")
+            errItem.toolTip = serveError
+            serveMenu.addItem(errItem)
+        } else if entries.isEmpty {
+            serveMenu.addItem(item("No active Serve or Funnel endpoints"))
+        } else {
+            func addEntrySubmenu(_ entry: ServeEntry) {
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                let scopeDesc = entry.isFunnel ? "Public Internet (Funnel)" : "Tailnet Only (Serve)"
+                let sessionDesc = entry.isForeground ? " · Foreground CLI" : " · Background"
+                sub.addItem(item("\(scopeDesc)\(sessionDesc)"))
+                if let svc = entry.serviceName, !svc.isEmpty {
+                    sub.addItem(item("Service: \(cleanLabel(svc))"))
+                }
+                if let pp = entry.proxyProtocol, pp > 0 {
+                    sub.addItem(item("PROXY Protocol: v\(pp)"))
+                }
+                sub.addItem(.separator())
+                if let url = entry.browsableURL {
+                    let openItem = item("Open in Browser…", #selector(openExternalURL(_:)), symbol: "safari")
+                    openItem.representedObject = url
+                    openItem.toolTip = url.absoluteString
+                    sub.addItem(openItem)
+                }
+                sub.addItem(copyMenuItem(label: "URL", value: entry.urlString))
+                sub.addItem(copyMenuItem(label: "Target", value: entry.target))
+                sub.addItem(.separator())
+                let stopItem = item("Turn Off", #selector(stopServeEntry(_:)),
+                                    enabled: !busy && !entry.isForeground, symbol: "stop.circle")
+                stopItem.representedObject = ServeEntryBox(entry)
+                if entry.isForeground {
+                    stopItem.toolTip = "This endpoint is owned by a foreground CLI session and stops when that CLI command exits."
+                } else {
+                    stopItem.toolTip = "Stop and remove this \(entry.isFunnel ? "Funnel" : "Serve") endpoint."
+                }
+                sub.addItem(stopItem)
+                appendRoot(cleanLabel(entry.menuTitle), submenu: sub, to: serveMenu,
+                           symbol: entry.isFunnel ? "globe" : "lock.shield")
+            }
+
+            if !funnelEntries.isEmpty {
+                serveMenu.addItem(item("Public Funnel (\(funnelEntries.count))"))
+                for entry in funnelEntries { addEntrySubmenu(entry) }
+            }
+            if !tailnetEntries.isEmpty {
+                if !funnelEntries.isEmpty { serveMenu.addItem(.separator()) }
+                serveMenu.addItem(item("Tailnet Serve (\(tailnetEntries.count))"))
+                for entry in tailnetEntries { addEntrySubmenu(entry) }
+            }
+        }
+
+        serveMenu.addItem(.separator())
+        let newServe = item("New Serve…", #selector(promptNewServe), enabled: !busy, symbol: "plus.circle")
+        newServe.toolTip = "Share a local port, URL, or file/folder privately within your tailnet."
+        serveMenu.addItem(newServe)
+
+        let newFunnel = item("New Funnel…", #selector(promptNewFunnel), enabled: !busy, symbol: "globe.badge.chevron.backward")
+        newFunnel.toolTip = "Expose a local service publicly to the internet via Tailscale Funnel (ports 443, 8443, 10000)."
+        serveMenu.addItem(newFunnel)
+
+        serveMenu.addItem(.separator())
+        let hasBg = serveConfig?.hasBackgroundEntries == true
+        let resetItem = item("Reset All Serve & Funnel…", #selector(resetAllServe),
+                             enabled: !busy && hasBg, symbol: "trash")
+        resetItem.toolTip = hasBg ? "Remove all background Serve and Funnel configurations." : "No background Serve or Funnel configurations to reset."
+        serveMenu.addItem(resetItem)
+
+        let refreshServe = item("Refresh Serve Status", #selector(refreshServeNow), symbol: "arrow.clockwise")
+        serveMenu.addItem(refreshServe)
+
+        let rootTitle: String
+        if !entries.isEmpty {
+            if !funnelEntries.isEmpty && !tailnetEntries.isEmpty {
+                rootTitle = "Serve & Funnel · \(tailnetEntries.count) Serve, \(funnelEntries.count) Funnel"
+            } else if !funnelEntries.isEmpty {
+                rootTitle = "Serve & Funnel · \(funnelEntries.count) Funnel"
+            } else {
+                rootTitle = "Serve & Funnel · \(tailnetEntries.count) Serve"
+            }
+        } else {
+            rootTitle = "Serve & Funnel"
+        }
+        appendRoot(rootTitle, submenu: serveMenu, to: menu, symbol: "globe")
+    }
+
     func appendSettingsAndAccountsMenu(to menu: NSMenu) {
         let settingsMenu = NSMenu()
         settingsMenu.autoenablesItems = false
         let busy = controlToken != nil || routingCommandInFlight
+        let prefsAvailable = preferences != nil
+
+        // Networking & Routing
         let routesItem = item("Accept Subnet Routes", #selector(toggleAcceptRoutes),
                               enabled: !busy && preferences?.routeAll != nil)
         routesItem.state = preferences?.routeAll == true ? .on : .off
@@ -1734,6 +2102,118 @@ private extension AppDelegate {
         dnsItem.state = preferences?.corpDNS == true ? .on : .off
         dnsItem.toolTip = preferenceError ?? "Use MagicDNS and tailnet DNS settings."
         settingsMenu.addItem(dnsItem)
+
+        let advertisedSubnets = preferences?.advertisedSubnetRoutes ?? []
+        let subnetTitle = advertisedSubnets.isEmpty
+            ? "Advertise Subnet Routes…"
+            : "Advertise Subnet Routes (\(advertisedSubnets.count))…"
+        let advertiseSubnetsItem = item(subnetTitle, #selector(promptAdvertiseSubnetRoutes),
+                                        enabled: !busy && prefsAvailable)
+        advertiseSubnetsItem.state = advertisedSubnets.isEmpty ? .off : .on
+        advertiseSubnetsItem.toolTip = advertisedSubnets.isEmpty
+            ? "Expose local CIDR subnet routes to your tailnet (e.g. 192.168.1.0/24)."
+            : "Advertising: \(advertisedSubnets.joined(separator: ", "))"
+        settingsMenu.addItem(advertiseSubnetsItem)
+
+        let appConnectorItem = item("Advertise as App Connector", #selector(toggleAppConnector),
+                                    enabled: !busy && prefsAvailable)
+        appConnectorItem.state = preferences?.advertisesAppConnector == true ? .on : .off
+        appConnectorItem.toolTip = preferenceError ?? "Offer this Mac as an App Connector for domain-specific tailnet traffic."
+        settingsMenu.addItem(appConnectorItem)
+
+        settingsMenu.addItem(.separator())
+
+        // Access & Security
+        let shieldsItem = item("Shields Up (Block Incoming)", #selector(toggleShieldsUp),
+                               enabled: !busy && preferences?.shieldsUp != nil)
+        shieldsItem.state = preferences?.shieldsUp == true ? .on : .off
+        shieldsItem.toolTip = preferenceError ?? "Block all incoming connections from other devices on your tailnet."
+        settingsMenu.addItem(shieldsItem)
+
+        let sshItem = item("Tailscale SSH Server", #selector(toggleRunSSH),
+                           enabled: !busy && preferences?.runSSH != nil)
+        sshItem.state = preferences?.runSSH == true ? .on : .off
+        sshItem.toolTip = preferenceError ?? "Run a Tailscale SSH server on this Mac according to tailnet ACLs."
+        settingsMenu.addItem(sshItem)
+
+        let webClientItem = item("Web Client (Port 5252)", #selector(toggleRunWebClient),
+                                 enabled: !busy && preferences?.runWebClient != nil)
+        webClientItem.state = preferences?.runWebClient == true ? .on : .off
+        webClientItem.toolTip = preferenceError ?? "Expose the Tailscale web management interface on this device over Tailscale port 5252."
+        settingsMenu.addItem(webClientItem)
+
+        if preferences?.runWebClient == true, let ip = status?.selfNode?.primaryAddress {
+            let host = ip.contains(":") ? "[\(ip)]" : ip
+            if let webURL = URL(string: "http://\(host):5252") {
+                let openWeb = item("Open Web Client…", #selector(openExternalURL(_:)), symbol: "safari")
+                openWeb.representedObject = webURL
+                openWeb.toolTip = webURL.absoluteString
+                settingsMenu.addItem(openWeb)
+            }
+        }
+
+        let postureItem = item("Report Device Posture", #selector(toggleReportPosture),
+                               enabled: !busy && preferences?.postureChecking != nil)
+        postureItem.state = preferences?.postureChecking == true ? .on : .off
+        postureItem.toolTip = preferenceError ?? "Allow the tailnet management plane to gather device posture information."
+        settingsMenu.addItem(postureItem)
+
+        settingsMenu.addItem(.separator())
+
+        // Identity, Relay & Updates
+        let hostnameOverride = preferences?.hostname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hostnameTitle = hostnameOverride.isEmpty
+            ? "Device Hostname…"
+            : "Device Hostname · \(cleanLabel(hostnameOverride))…"
+        let hostnameItem = item(hostnameTitle, #selector(promptHostname), enabled: !busy && prefsAvailable)
+        hostnameItem.toolTip = hostnameOverride.isEmpty
+            ? "Using macOS system hostname. Set a custom MagicDNS hostname or leave blank for OS default."
+            : "Custom hostname override: \(hostnameOverride)"
+        settingsMenu.addItem(hostnameItem)
+
+        let nickname = preferences?.profileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nicknameTitle = nickname.isEmpty
+            ? "Account Nickname…"
+            : "Account Nickname · \(cleanLabel(nickname))…"
+        let nicknameItem = item(nicknameTitle, #selector(promptNickname), enabled: !busy && prefsAvailable)
+        nicknameItem.toolTip = "Set a friendly nickname for the current Tailscale account profile."
+        settingsMenu.addItem(nicknameItem)
+
+        let relayPort = preferences?.relayServerPort
+        let relayTitle = relayPort.map { "Relay Server Port · \($0)…" } ?? "Relay Server Port…"
+        let relayItem = item(relayTitle, #selector(promptRelayServerPort), enabled: !busy && prefsAvailable)
+        relayItem.state = relayPort != nil ? .on : .off
+        relayItem.toolTip = relayPort.map { "Peer Relay UDP port: \($0). Clear to disable." }
+            ?? "Bind a UDP port for Peer Relay connections (0 picks a random port; leave blank to disable)."
+        settingsMenu.addItem(relayItem)
+
+        let updateCheckItem = item("Check for Tailscale Updates", #selector(toggleUpdateCheck),
+                                   enabled: !busy && preferences?.autoUpdateCheck != nil)
+        updateCheckItem.state = preferences?.autoUpdateCheck == true ? .on : .off
+        updateCheckItem.toolTip = preferenceError ?? "Notify when a newer Tailscale version is available."
+        settingsMenu.addItem(updateCheckItem)
+
+        let autoUpdateItem = item("Auto-Update Tailscale", #selector(toggleAutoUpdate),
+                                  enabled: !busy && prefsAvailable)
+        autoUpdateItem.state = preferences?.autoUpdateApply == true ? .on : .off
+        autoUpdateItem.toolTip = preferenceError ?? "Automatically apply Tailscale client updates when supported."
+        settingsMenu.addItem(autoUpdateItem)
+
+        settingsMenu.addItem(.separator())
+
+        // Session & Authentication
+        let reauthItem = item("Force Re-authenticate…", #selector(forceReauth), enabled: !busy, symbol: "key")
+        reauthItem.toolTip = "Run tailscale up --force-reauth to refresh your node authentication in the browser."
+        settingsMenu.addItem(reauthItem)
+
+        let addAccountItem = item("Add Another Account…", #selector(addNewAccount), enabled: !busy, symbol: "person.badge.plus")
+        addAccountItem.toolTip = "Sign in to an additional Tailscale account profile."
+        settingsMenu.addItem(addAccountItem)
+
+        let logoutItem = item("Log Out…", #selector(logoutTailscale), enabled: !busy, symbol: "rectangle.portrait.and.arrow.right")
+        logoutItem.toolTip = "Disconnect and log out of the current Tailscale account on this device."
+        settingsMenu.addItem(logoutItem)
+
         appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu, symbol: "gearshape")
 
         if !profiles.isEmpty {
@@ -1748,6 +2228,8 @@ private extension AppDelegate {
                 entry.toolTip = "Profile ID: \(profile.id)"
                 acctMenu.addItem(entry)
             }
+            acctMenu.addItem(.separator())
+            acctMenu.addItem(item("Add Another Account…", #selector(addNewAccount), enabled: !busy, symbol: "person.badge.plus"))
             let currentLabel = profiles.first(where: { $0.id == currentProfileID })?.displayLabel ?? "Accounts"
             appendRoot("Account · \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu, symbol: "person.crop.circle")
         }
@@ -1765,13 +2247,35 @@ private extension AppDelegate {
 
     @objc func refreshNow() {
         lastProfileRefresh = nil
+        lastServeRefresh = nil
         statusRefresh.invalidate()
         refreshStatus()
+        refreshServeConfig(force: true)
         refreshSleepPrevention()
         refreshRoutingHelper(force: true)
     }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
-    @objc func quitApp() { NSApp.terminate(nil) }
+    @objc func quitApp() {
+        guard preventSleepEnabled, !sleepToggleInFlight, !sleeping else {
+            NSApp.terminate(nil)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Prevent Sleep is still on"
+        alert.informativeText = "This Mac will not sleep, even with the lid closed, until the setting is turned off. Quitting Trayscale does not turn it off."
+        alert.addButton(withTitle: "Turn Off and Quit")
+        alert.addButton(withTitle: "Leave On and Quit")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            // Stay open if the change fails or is declined, so it can be retried.
+            setSleepPrevention(false) { if $0 { NSApp.terminate(nil) } }
+        case .alertSecondButtonReturn: NSApp.terminate(nil)
+        default: break
+        }
+    }
 
     @objc func showLastNotice() {
         guard let notice = lastNotice else { return }
@@ -1780,7 +2284,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.7.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.8.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -1963,6 +2467,322 @@ private extension AppDelegate {
                    successMessage: next ? "Enabled Tailscale DNS (--accept-dns)." : "Disabled Tailscale DNS (--accept-dns).")
     }
 
+    @objc func openExternalURL(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func refreshServeNow() {
+        lastServeRefresh = nil
+        refreshServeConfig(force: true)
+    }
+
+    @objc func promptNewServe() { presentServeEditor(initialFunnel: false) }
+    @objc func promptNewFunnel() { presentServeEditor(initialFunnel: true) }
+
+    private func presentServeEditor(initialFunnel: Bool) {
+        guard controlToken == nil, !routingCommandInFlight, !sleeping, !terminating else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let editor = ServeEditorController(initialFunnel: initialFunnel)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = initialFunnel ? "New Tailscale Funnel" : "New Tailscale Serve"
+        alert.informativeText = "Configure a background endpoint without using the terminal."
+        alert.accessoryView = editor.container
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = editor.targetField
+        guard alert.runModal() == .alertFirstButtonReturn, !sleeping, !terminating else { return }
+
+        guard let port = editor.selectedPort else {
+            notify("Invalid Port", "Enter a valid port number between 1 and 65535.")
+            return
+        }
+        let funnel = editor.isFunnel
+        let proto = editor.selectedProtocol
+        let mount = editor.mountPathField.stringValue
+        let target = editor.targetField.stringValue
+        do {
+            let args = try ServeCommandBuilder.buildStartArguments(
+                funnel: funnel,
+                protocolKind: proto,
+                port: port,
+                mountPath: mount,
+                target: target,
+                proxyProtocol: editor.selectedProxyProtocol
+            )
+            let modeLabel = funnel ? "Funnel" : "Serve"
+            if funnel {
+                guard confirmAction(
+                    title: "Make this public on the internet?",
+                    message: "Anyone with the address will be able to reach \(target.trimmingCharacters(in: .whitespacesAndNewlines)) through port \(port), without signing in to your tailnet. It stays public until you turn it off.",
+                    confirmTitle: "Make Public"
+                ) else { return }
+            }
+            runControl(args,
+                       successTitle: "\(modeLabel) Started",
+                       successMessage: "Configured \(modeLabel) (\(proto.displayName) :\(port) -> \(target.trimmingCharacters(in: .whitespacesAndNewlines))).",
+                       confirmEndpoint: { $0.hasBackgroundEndpoint(funnel: funnel, protocolKind: proto, port: port) })
+        } catch {
+            notify("Invalid Serve Configuration", error.localizedDescription)
+        }
+    }
+
+    @objc func showServeApproval(_ url: NSURL) {
+        if confirmAction(title: "Approval needed",
+                         message: "Your tailnet has not enabled this feature, so the endpoint was not started. Approve it in the browser, then start the endpoint again.",
+                         confirmTitle: "Open Approval Page", style: .informational) {
+            NSWorkspace.shared.open(url as URL)
+        }
+    }
+
+    @objc func stopServeEntry(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? ServeEntryBox else { return }
+        let entry = box.entry
+        guard !entry.isForeground else { return }
+        let modeLabel = entry.isFunnel ? "Funnel" : "Serve"
+        runControl(entry.turnOffArguments,
+                   successTitle: "\(modeLabel) Stopped",
+                   successMessage: "Turned off \(entry.protocolKind.displayName) :\(entry.port) (\(entry.target)).")
+    }
+
+    @objc func resetAllServe() {
+        guard !sleeping, !terminating else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Reset All Serve & Funnel?"
+        alert.informativeText = "This removes all background Tailscale Serve and Funnel configurations on this Mac."
+        alert.addButton(withTitle: "Reset All")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, !sleeping, !terminating else { return }
+        runControl(["serve", "reset"],
+                   successTitle: "Serve & Funnel Reset",
+                   successMessage: "Cleared all background Serve and Funnel configurations.")
+    }
+
+    private func promptTextInput(title: String, message: String, placeholder: String,
+                                 initialValue: String, confirmTitle: String = "Save") -> String? {
+        guard !sleeping, !terminating else { return nil }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = placeholder
+        field.stringValue = initialValue
+        alert.accessoryView = field
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn, !sleeping, !terminating else { return nil }
+        return field.stringValue
+    }
+
+    private func confirmAction(title: String, message: String, confirmTitle: String,
+                               style: NSAlert.Style = .warning) -> Bool {
+        guard !sleeping, !terminating else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn && !sleeping && !terminating
+    }
+
+    @objc func toggleShieldsUp() {
+        guard let current = preferences?.shieldsUp else { return }
+        let next = !current
+        runControl(["set", "--shields-up=\(next)"],
+                   successTitle: "Shields Up Updated",
+                   successMessage: next ? "Enabled Shields Up (incoming tailnet connections blocked)."
+                                        : "Disabled Shields Up (incoming tailnet connections allowed).")
+    }
+
+    @objc func toggleRunSSH() {
+        guard let current = preferences?.runSSH else { return }
+        let next = !current
+        if !next {
+            guard confirmAction(
+                title: "Disable Tailscale SSH Server?",
+                message: "Existing or future Tailscale SSH connections to this Mac will be closed or rejected.",
+                confirmTitle: "Disable SSH"
+            ) else { return }
+            runControl(["set", "--ssh=false", "--accept-risk=lose-ssh"],
+                       successTitle: "Tailscale SSH Updated",
+                       successMessage: "Disabled Tailscale SSH server.")
+        } else {
+            runControl(["set", "--ssh=true"],
+                       successTitle: "Tailscale SSH Updated",
+                       successMessage: "Enabled Tailscale SSH server.")
+        }
+    }
+
+    @objc func toggleRunWebClient() {
+        guard let current = preferences?.runWebClient else { return }
+        let next = !current
+        runControl(["set", "--webclient=\(next)"],
+                   successTitle: "Web Client Updated",
+                   successMessage: next ? "Enabled Tailscale Web Client on port 5252."
+                                        : "Disabled Tailscale Web Client.")
+    }
+
+    @objc func toggleReportPosture() {
+        guard let current = preferences?.postureChecking else { return }
+        let next = !current
+        runControl(["set", "--report-posture=\(next)"],
+                   successTitle: "Device Posture Updated",
+                   successMessage: next ? "Enabled device posture reporting."
+                                        : "Disabled device posture reporting.")
+    }
+
+    @objc func toggleAppConnector() {
+        guard let preferences else { return }
+        let next = !preferences.advertisesAppConnector
+        if next {
+            guard confirmAction(
+                title: "Advertise as App Connector on macOS?",
+                message: "Tailscale marks macOS App Connector mode as experimental. Continue and accept risk?",
+                confirmTitle: "Enable App Connector"
+            ) else { return }
+            runControl(["set", "--advertise-connector=true", "--accept-risk=mac-app-connector"],
+                       successTitle: "App Connector Updated",
+                       successMessage: "Advertising this Mac as an App Connector.")
+        } else {
+            runControl(["set", "--advertise-connector=false"],
+                       successTitle: "App Connector Updated",
+                       successMessage: "Stopped advertising this Mac as an App Connector.")
+        }
+    }
+
+    @objc func toggleUpdateCheck() {
+        guard let current = preferences?.autoUpdateCheck else { return }
+        let next = !current
+        runControl(["set", "--update-check=\(next)"],
+                   successTitle: "Update Check Updated",
+                   successMessage: next ? "Enabled Tailscale update notifications."
+                                        : "Disabled Tailscale update notifications.")
+    }
+
+    @objc func toggleAutoUpdate() {
+        let next = !(preferences?.autoUpdateApply == true)
+        runControl(["set", "--auto-update=\(next)"],
+                   successTitle: "Auto-Update Updated",
+                   successMessage: next ? "Enabled Tailscale auto-updates."
+                                        : "Disabled Tailscale auto-updates.")
+    }
+
+    @objc func promptAdvertiseSubnetRoutes() {
+        let current = (preferences?.advertisedSubnetRoutes ?? []).joined(separator: ", ")
+        guard let input = promptTextInput(
+            title: "Advertise Subnet Routes",
+            message: "Enter comma-separated CIDR routes to advertise (for example: 192.168.1.0/24, 10.0.0.0/8). Leave blank to stop advertising subnet routes. Exit Node advertising is preserved.",
+            placeholder: "192.168.1.0/24, 10.0.0.0/8",
+            initialValue: current
+        ) else { return }
+        guard let routes = ServeCommandBuilder.validateSubnetRoutes(input) else {
+            notify("Invalid Subnet Routes", "Enter valid comma-separated IPv4 or IPv6 CIDR prefixes (e.g. 192.168.1.0/24).")
+            return
+        }
+        let value = routes.joined(separator: ",")
+        runControl(["set", "--advertise-routes=\(value)"],
+                   successTitle: "Advertised Subnet Routes Updated",
+                   successMessage: routes.isEmpty ? "Cleared advertised subnet routes."
+                                                  : "Advertising subnet routes: \(routes.joined(separator: ", ")).")
+    }
+
+    @objc func promptHostname() {
+        let current = preferences?.hostname ?? ""
+        guard let input = promptTextInput(
+            title: "Device Hostname",
+            message: "Set a custom Tailscale MagicDNS hostname for this Mac, or leave blank to use the macOS system hostname.",
+            placeholder: "my-macbook",
+            initialValue: current
+        ) else { return }
+        guard let validated = ServeCommandBuilder.validateHostname(input) else {
+            notify("Invalid Hostname", "Hostname may contain only letters, digits, and internal hyphens (max 63 characters).")
+            return
+        }
+        runControl(["set", "--hostname=\(validated)"],
+                   successTitle: "Device Hostname Updated",
+                   successMessage: validated.isEmpty ? "Reset hostname to macOS default."
+                                                     : "Updated Tailscale hostname to \(validated).")
+    }
+
+    @objc func promptNickname() {
+        let current = preferences?.profileName ?? ""
+        guard let input = promptTextInput(
+            title: "Account Nickname",
+            message: "Set a local nickname for the current Tailscale account profile, or leave blank to clear it.",
+            placeholder: "Work or Personal",
+            initialValue: current
+        ) else { return }
+        guard let validated = ServeCommandBuilder.validateNickname(input) else {
+            notify("Invalid Nickname", "Nickname must not start with '-' or contain control characters (max 64 characters).")
+            return
+        }
+        runControl(["set", "--nickname=\(validated)"],
+                   successTitle: "Account Nickname Updated",
+                   successMessage: validated.isEmpty ? "Cleared account nickname."
+                                                     : "Updated account nickname to \(validated).")
+    }
+
+    @objc func promptRelayServerPort() {
+        let current = preferences?.relayServerPort.map(String.init) ?? ""
+        guard let input = promptTextInput(
+            title: "Peer Relay Server Port",
+            message: "Enter a UDP port number (0 chooses a random unused port), or leave blank to disable Peer Relay.",
+            placeholder: "40000",
+            initialValue: current
+        ) else { return }
+        guard let validated = ServeCommandBuilder.validateRelayPort(input) else {
+            notify("Invalid Relay Port", "Enter a port number between 0 and 65535, or leave blank to disable.")
+            return
+        }
+        runControl(["set", "--relay-server-port=\(validated)"],
+                   successTitle: "Relay Server Port Updated",
+                   successMessage: validated.isEmpty ? "Disabled Peer Relay server."
+                                                     : "Updated Peer Relay UDP port to \(validated).")
+    }
+
+    @objc func forceReauth() {
+        guard confirmAction(
+            title: "Force Re-authenticate?",
+            message: "Tailscale will start a fresh authentication flow. Choose 'Continue Sign In…' from the menu if a browser tab does not open automatically.",
+            confirmTitle: "Re-authenticate"
+        ) else { return }
+        runControl(["up", "--force-reauth"],
+                   successTitle: "Re-authentication Requested",
+                   successMessage: "Completed re-authentication.")
+    }
+
+    @objc func addNewAccount() {
+        guard confirmAction(
+            title: "Add another account?",
+            message: "This Mac disconnects from the current tailnet while you sign in. To go back, choose the previous account from the Account menu. If this Mac user is not an administrator, the new account may need operator access granted from Terminal.",
+            confirmTitle: "Continue"
+        ) else { return }
+        runControl(["login"],
+                   successTitle: "Account Sign-In Ready",
+                   successMessage: "Started sign-in for a new Tailscale account.")
+    }
+
+    @objc func logoutTailscale() {
+        guard confirmAction(
+            title: "Log Out of Tailscale?",
+            message: "This disconnects this Mac from your tailnet and expires the current node session until you sign in again.",
+            confirmTitle: "Log Out"
+        ) else { return }
+        runControl(["logout"],
+                   successTitle: "Logged Out",
+                   successMessage: "Logged out of the current Tailscale account.")
+    }
+
     @objc func switchProfile(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               TailscaleNetworkHelpers.isValidProfileID(id) else { return }
@@ -2054,7 +2874,8 @@ private extension AppDelegate {
     }
 
     func runControl(_ args: [String], successTitle: String, successMessage: String,
-                    routing: RoutingControlMode = .ordinary) {
+                    routing: RoutingControlMode = .ordinary,
+                    confirmEndpoint: ((ServeConfig) -> Bool)? = nil) {
         guard controlToken == nil, !routingCommandInFlight, !terminating, !sleeping else { return }
         let expectedExit = ExitSelection(preferences)
         cancelEgressCheck()
@@ -2109,7 +2930,12 @@ private extension AppDelegate {
                         }
                     } catch { helperError = error.localizedDescription }
                 }
-                return .completed(result, helperResponse, helperError)
+                // The CLI can exit successfully after only printing an approval link.
+                var endpointConfirmed: Bool?
+                if let confirmEndpoint, result.succeeded {
+                    endpointConfirmed = (try? currentClient.serveConfig(cancellation: token)).map(confirmEndpoint)
+                }
+                return .completed(result, helperResponse, helperError, endpointConfirmed: endpointConfirmed)
             }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
@@ -2141,14 +2967,22 @@ private extension AppDelegate {
                     self.refreshStatus()
                     self.refreshRoutingHelper(force: true)
                     self.explainExitRecovery()
-                case .success(.completed(let result, let helperResponse, let helperError)):
-                    if args.first == "switch" && result.succeeded { self.resetProfileState() }
+                case .success(.completed(let result, let helperResponse, let helperError, let endpointConfirmed)):
+                    if (args.first == "switch" || args.first == "logout" || args.first == "login") && result.succeeded { self.resetProfileState() }
+                    if args.first == "serve" || args.first == "funnel" { self.lastServeRefresh = nil; self.refreshServeConfig(force: true) }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
                     else if let error = helperError { self.routingError = error }
                     self.refreshRoutingHelper(force: true)
                     self.refreshStatus { [weak self] in
                         guard let self else { return }
-                        if result.succeeded {
+                        if confirmEndpoint != nil, endpointConfirmed != true, !result.cancelled,
+                           let url = ServeCommandBuilder.approvalURL(in: result.stdout + "\n" + result.stderr) {
+                            self.notify("Tailnet Approval Needed", "The endpoint was not started. Approve the feature for your tailnet, then start it again.")
+                            // Outside this main-queue block, so refreshes continue behind the alert.
+                            self.perform(#selector(self.showServeApproval(_:)), with: url as NSURL, afterDelay: 0)
+                        } else if result.succeeded, endpointConfirmed == false {
+                            self.notify("Endpoint Not Started", "The command finished, but tailscaled does not list this endpoint. Check that Serve or Funnel is allowed in your tailnet.")
+                        } else if result.succeeded {
                             if let error = helperError {
                                 let detail = routing == .clearExitNode || routing == .disableAfterClear
                                     ? "The daemon accepted the clear request, but helper recovery is unavailable or not confirmed.\n\(error)"
@@ -2577,8 +3411,14 @@ extension AppDelegate {
         else if let device = menu as? DeviceMenu { populateDeviceMenu(device) }
     }
 
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        guard menu === mainMenu, item == nil, openMenuNeedsUpdate else { return }
+        DispatchQueue.main.async { [weak self] in self?.updateOpenMainMenu() }
+    }
+
     func menuDidClose(_ menu: NSMenu) {
         if openMenu === menu { openMenu = nil }
+        if menu === mainMenu { openMenuNeedsUpdate = false }
         updateIcon()
     }
 }
@@ -2589,18 +3429,31 @@ extension AppDelegate {
     // background services or requesting notification permission.
     func fixtureMenu(status: TailscaleStatus?, preferences: DaemonPreferences?,
                      routing: RouteHelperStatus, refreshing: Bool = false,
-                     preventSleep: Bool = false, sleepToggleInFlight: Bool = false) -> NSMenu {
+                     preventSleep: Bool = false, sleepToggleInFlight: Bool = false,
+                     serveConfig: ServeConfig? = nil, serveError: String? = nil) -> NSMenu {
         self.status = status
         self.preferences = preferences
         self.routingStatus = routing
         self.preventSleepEnabled = preventSleep
         self.sleepToggleInFlight = sleepToggleInFlight
+        self.serveConfig = serveConfig
+        self.serveError = serveError
         daemonReachable = status != nil
         running = status?.backendState == "Running"
         if refreshing { _ = statusRefresh.begin() }
         mainMenu.autoenablesItems = false
         menuNeedsUpdate(mainMenu)
         return mainMenu
+    }
+
+    // Deliver new state to a menu that is already on screen.
+    func fixtureLateUpdate(status: TailscaleStatus?, highlighted: Bool) {
+        openMenu = mainMenu
+        defer { openMenu = nil }
+        self.status = status
+        daemonReachable = status != nil
+        running = status?.backendState == "Running"
+        updateOpenMainMenu(highlighted: highlighted)
     }
 
     static func fixtureMenuBarIcon(preventSleep: Bool) -> NSImage {

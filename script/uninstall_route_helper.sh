@@ -72,7 +72,7 @@ cleanup() {
     local result=$?
     trap - EXIT INT TERM
     if [ "$LOCKED" -eq 1 ]; then
-        /bin/rm -f "$LOCK_DIR/job.txt"
+        /bin/rm -f "$LOCK_DIR/job.txt" "$LOCK_DIR/state.json"
         /bin/rmdir "$LOCK_DIR" || true
     fi
     exit "$result"
@@ -99,6 +99,20 @@ if /bin/launchctl print "$SERVICE" >"$LOCK_DIR/job.txt" 2>/dev/null; then
     fi
 fi
 "$HELPER_PATH" --cleanup-only --config "$CONFIG_PATH" || fail 'Some routes could not be safely cleaned up. The stopped helper and its recovery journal are preserved; retry after inspecting the helper log.'
+# A later install must start disabled, so clear only the saved opt-in. Edit a
+# copy and rename it so an interrupted run cannot damage the recovery journal.
+STATE_PATH="$CONFIG_DIR/state.json"
+if [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ]; then
+    safe_file "$STATE_PATH"
+    if [ "$(/usr/bin/plutil -extract enabled raw -o - "$STATE_PATH" 2>/dev/null)" = true ]; then
+        STATE_COPY="$LOCK_DIR/state.json"
+        if ! /bin/cp -p "$STATE_PATH" "$STATE_COPY" ||
+           ! /usr/bin/plutil -replace enabled -bool false "$STATE_COPY" ||
+           ! /bin/chmod 600 "$STATE_COPY" || ! /bin/mv -f "$STATE_COPY" "$STATE_PATH"; then
+            fail 'Could not reset the saved routing setting; files are preserved. Retry the uninstall.'
+        fi
+    fi
+fi
 /bin/rm -f "$DAEMON_PATH" "$HELPER_PATH" "$CONFIG_PATH"
 say 'Removed the optional routing helper and its LaunchDaemon.'
 say "Preserved root-owned recovery journal and log in: $CONFIG_DIR"

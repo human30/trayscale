@@ -277,6 +277,21 @@ class RouteHelperInstallerTest(unittest.TestCase):
         self.assertFalse((self.config_dir / "install.lock").exists())
         self.assertEqual([args[0] for args in self.calls("helper")], ["--check-uninstall", "--cleanup-only"])
 
+    def test_uninstall_clears_saved_opt_in_and_keeps_other_journal_fields(self):
+        self.existing_install()
+        state = self.config_dir / "state.json"
+        journal = {"version": 1, "enabled": True, "ownedRoutes": [], "wasManaging": False, "recoveryUntilWall": 12.5}
+        state.write_text(json.dumps(journal))
+        state.chmod(0o600)
+        result = self.invoke(uninstall=True, env={"MOCK_FAIL_CLEANUP": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(state.read_text()), journal)
+        result = self.invoke(uninstall=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(state.read_text()), dict(journal, enabled=False))
+        self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.config_dir / "install.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

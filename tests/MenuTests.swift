@@ -287,6 +287,16 @@ struct MenuTests {
         expect(AppDelegate.fixtureMenuBarIcon(preventSleep: false).isTemplate == true &&
                AppDelegate.fixtureMenuBarIcon(preventSleep: true).isTemplate == false,
                "menu bar icon switches from template monochrome to colored green when Prevent Sleep is active")
+        let openMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready)
+        let connectedRow = openMenu.items.first
+        app.fixtureLateUpdate(status: status, highlighted: false)
+        expect(openMenu.items.first === connectedRow, "an unchanged refresh leaves open menu rows in place")
+        app.fixtureLateUpdate(status: stoppedStatus, highlighted: true)
+        expect(openMenu.items.first === connectedRow, "an open menu does not move rows under a highlighted item")
+        app.fixtureLateUpdate(status: stoppedStatus, highlighted: false)
+        expect(openMenu.items.first?.title == "Disconnected · Stopped" &&
+               openMenu.items.filter { $0.title == "Quit Trayscale" }.count == 1,
+               "a late refresh updates the open menu")
         var matchingHelper = ready
         matchingHelper.helperVersion = RouteHelperLocation.helperVersion
         let matchedMenu = app.fixtureMenu(status: status, preferences: prefs, routing: matchingHelper)
@@ -301,6 +311,78 @@ struct MenuTests {
                outdatedRouting?.title.contains("Update") == true &&
                outdatedRouting?.submenu?.items.contains { $0.title.hasPrefix("Helper Update Needed (v2.5.4 vs v\(RouteHelperLocation.helperVersion))") } == true,
                "outdated helper version surfaces Helper Update Needed against RouteHelperLocation.helperVersion")
+        // Serve & Funnel submenu and expanded Tailscale Settings tests
+        let richPrefs = try decoder.decode(DaemonPreferences.self, from: Data(#"""
+        {
+          "WantRunning": true,
+          "CorpDNS": true,
+          "RouteAll": false,
+          "ShieldsUp": true,
+          "RunSSH": true,
+          "RunWebClient": true,
+          "Hostname": "studio-mac",
+          "ProfileName": "Home",
+          "PostureChecking": false,
+          "AppConnector": {"Advertise": true},
+          "AutoUpdate": {"Check": true, "Apply": true},
+          "AdvertiseRoutes": ["192.168.10.0/24"],
+          "RelayServerPort": 40000
+        }
+        """#.utf8))
+        let serveFixture = try decoder.decode(ServeConfig.self, from: Data(#"""
+        {
+          "TCP": {"443": {"HTTPS": true}, "5432": {"TCPForward": "127.0.0.1:5432"}},
+          "Web": {"local.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}},
+          "AllowFunnel": {"local.example.ts.net:443": true},
+          "Foreground": {
+            "fg-1": {
+              "TCP": {"8443": {"HTTPS": true}},
+              "Web": {"local.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8000"}}}}
+            }
+          }
+        }
+        """#.utf8))
+        let richMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready, serveConfig: serveFixture)
+        let serveRoot = richMenu.items.first { $0.title.hasPrefix("Serve & Funnel") }
+        let serveSub = serveRoot?.submenu
+        expect(serveRoot?.title == "Serve & Funnel · 2 Serve, 1 Funnel",
+               "Serve & Funnel root title summarizes active Serve and Funnel counts")
+        expect(serveSub?.item(withTitle: "New Serve…")?.isEnabled == true &&
+               serveSub?.item(withTitle: "New Funnel…")?.isEnabled == true &&
+               serveSub?.item(withTitle: "Reset All Serve & Funnel…")?.isEnabled == true,
+               "Serve & Funnel submenu exposes creation and reset actions")
+        let funnelItem = serveSub?.items.first { $0.title.contains("[Funnel]") }
+        expect(funnelItem?.submenu?.item(withTitle: "Open in Browser…") != nil &&
+               funnelItem?.submenu?.item(withTitle: "Turn Off")?.isEnabled == true,
+               "background Funnel HTTPS entry provides Open in Browser and enabled Turn Off")
+        let fgItem = serveSub?.items.first { $0.title.contains("CLI") }
+        expect(fgItem?.submenu?.item(withTitle: "Turn Off")?.isEnabled == false,
+               "foreground CLI serve entry disables Turn Off in the menu")
+
+        let emptyServeMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
+                                             serveConfig: ServeConfig(tcp: nil, web: nil, allowFunnel: nil, services: nil, foreground: nil))
+        let emptyServeSub = emptyServeMenu.items.first { $0.title == "Serve & Funnel" }?.submenu
+        expect(emptyServeSub?.item(withTitle: "No active Serve or Funnel endpoints") != nil &&
+               emptyServeSub?.item(withTitle: "Reset All Serve & Funnel…")?.isEnabled == false,
+               "empty Serve config shows empty notice and disables Reset All")
+
+        let settingsSub = richMenu.items.first { $0.title == "Tailscale Settings" }?.submenu
+        expect(settingsSub?.item(withTitle: "Shields Up (Block Incoming)")?.state == .on &&
+               settingsSub?.item(withTitle: "Tailscale SSH Server")?.state == .on &&
+               settingsSub?.item(withTitle: "Web Client (Port 5252)")?.state == .on &&
+               settingsSub?.item(withTitle: "Open Web Client…") != nil,
+               "expanded Tailscale Settings reflects security toggles and shows Open Web Client when enabled")
+        expect(settingsSub?.item(withTitle: "Advertise Subnet Routes (1)…")?.state == .on &&
+               settingsSub?.item(withTitle: "Advertise as App Connector")?.state == .on &&
+               settingsSub?.item(withTitle: "Device Hostname · studio-mac…") != nil &&
+               settingsSub?.item(withTitle: "Account Nickname · Home…") != nil &&
+               settingsSub?.item(withTitle: "Relay Server Port · 40000…")?.state == .on &&
+               settingsSub?.item(withTitle: "Check for Tailscale Updates")?.state == .on &&
+               settingsSub?.item(withTitle: "Auto-Update Tailscale")?.state == .on &&
+               settingsSub?.item(withTitle: "Force Re-authenticate…")?.isEnabled == true &&
+               settingsSub?.item(withTitle: "Add Another Account…")?.isEnabled == true &&
+               settingsSub?.item(withTitle: "Log Out…")?.isEnabled == true,
+               "expanded Tailscale Settings exposes full terminal-free configuration controls")
         if failures > 0 { exit(1) }
         print("All menu checks passed.")
     }

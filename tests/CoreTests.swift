@@ -397,10 +397,170 @@ struct CoreTests {
         expect(observedAttempts >= 1 && observedAttempts <= 2,
                "repeated stop() calls while stopped do not defeat TailscaleBusWatcher retry backoff (attempts=\(observedAttempts))")
 
+        try testServeAndExpandedPreferences()
         try testNativeUnixHTTPTransport()
 
         print("\n\(failures == 0 ? "All core checks passed." : "\(failures) checks failed.")")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func testServeAndExpandedPreferences() throws {
+        // Expanded DaemonPreferences decoding
+        let fullPrefsJSON = #"""
+        {
+          "WantRunning": true,
+          "CorpDNS": true,
+          "RouteAll": true,
+          "ShieldsUp": true,
+          "RunSSH": true,
+          "RunWebClient": true,
+          "Hostname": "mac-studio",
+          "ProfileName": "Work",
+          "OperatorUser": "alice",
+          "PostureChecking": true,
+          "AppConnector": {"Advertise": true},
+          "AutoUpdate": {"Check": true, "Apply": "unset"},
+          "AdvertiseRoutes": ["0.0.0.0/0", "::/0", "192.168.1.0/24", "10.0.0.0/8"],
+          "RelayServerPort": 40000
+        }
+        """#
+        let fullPrefs = try JSONDecoder().decode(DaemonPreferences.self, from: Data(fullPrefsJSON.utf8))
+        expect(fullPrefs.shieldsUp == true && fullPrefs.runSSH == true && fullPrefs.runWebClient == true,
+               "expanded security preferences decode accurately")
+        expect(fullPrefs.hostname == "mac-studio" && fullPrefs.profileName == "Work" && fullPrefs.relayServerPort == 40000,
+               "hostname, nickname, and relay port decode accurately")
+        expect(fullPrefs.advertisesAppConnector && fullPrefs.postureChecking == true &&
+               fullPrefs.autoUpdateCheck == true && fullPrefs.autoUpdateApply == nil,
+               "AppConnector, PostureChecking, and OptBool unset decode accurately")
+        expect(fullPrefs.advertisesExitNode && fullPrefs.advertisedSubnetRoutes == ["192.168.1.0/24", "10.0.0.0/8"],
+               "advertisedSubnetRoutes excludes exit node default routes")
+        let autoApplyTrue = try JSONDecoder().decode(DaemonPreferences.self, from: Data(#"{"AutoUpdate":{"Check":false,"Apply":true}}"#.utf8))
+        expect(autoApplyTrue.autoUpdateCheck == false && autoApplyTrue.autoUpdateApply == true,
+               "AutoUpdate Apply boolean decodes true")
+
+        // ServeConfig decoding, entry extraction, and turnOffArguments
+        let serveJSON = #"""
+        {
+          "TCP": {
+            "443": {"HTTPS": true},
+            "8080": {"HTTP": true},
+            "5432": {"TCPForward": "127.0.0.1:5432"},
+            "8443": {"TCPForward": "127.0.0.1:9000", "TerminateTLS": "my-mac.tailnet.ts.net", "ProxyProtocol": 2}
+          },
+          "Web": {
+            "my-mac.tailnet.ts.net:443": {
+              "Handlers": {
+                "/": {"Proxy": "http://127.0.0.1:3000"},
+                "/docs": {"Path": "/Users/alice/site"}
+              }
+            },
+            "my-mac.tailnet.ts.net:8080": {
+              "Handlers": {
+                "/": {"Text": "hello"}
+              }
+            }
+          },
+          "AllowFunnel": {
+            "my-mac.tailnet.ts.net:443": true
+          },
+          "Foreground": {
+            "sess-1": {
+              "TCP": {"9999": {"HTTPS": true}},
+              "Web": {
+                "my-mac.tailnet.ts.net:9999": {
+                  "Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}
+                }
+              }
+            }
+          }
+        }
+        """#
+        let serveCfg = try JSONDecoder().decode(ServeConfig.self, from: Data(serveJSON.utf8))
+        let entries = serveCfg.entries(defaultHost: "my-mac.tailnet.ts.net.")
+        expect(entries.count == 6 && serveCfg.hasBackgroundEntries,
+               "ServeConfig decodes HTTPS, HTTP, TCP, TLS-terminated TCP, Funnel, and Foreground entries")
+        let funnelRoot = entries.first { $0.isFunnel && $0.port == 443 && $0.mountPath == "/" }
+        let funnelDocs = entries.first { $0.isFunnel && $0.port == 443 && $0.mountPath == "/docs" }
+        let tcpEntry = entries.first { $0.protocolKind == .tcp && $0.port == 5432 }
+        let tlsEntry = entries.first { $0.protocolKind == .tlsTerminatedTCP && $0.port == 8443 }
+        let fgEntry = entries.first { $0.isForeground && $0.port == 9999 }
+        expect(funnelRoot?.urlString == "https://my-mac.tailnet.ts.net/" &&
+               funnelRoot?.turnOffArguments == ["funnel", "--yes", "--https=443", "off"],
+               "Funnel root HTTPS entry formats clean URL and turnOffArguments")
+        expect(funnelDocs?.urlString == "https://my-mac.tailnet.ts.net/docs" &&
+               funnelDocs?.turnOffArguments == ["funnel", "--yes", "--https=443", "--set-path=/docs", "off"],
+               "Funnel mounted path includes --set-path in turnOffArguments")
+        expect(tcpEntry?.browsableURL == nil && tcpEntry?.turnOffArguments == ["serve", "--yes", "--tcp=5432", "off"],
+               "raw TCP serve entry is non-browsable and formats --tcp off args")
+        expect(tlsEntry?.proxyProtocol == 2 && tlsEntry?.turnOffArguments == ["serve", "--yes", "--tls-terminated-tcp=8443", "off"],
+               "TLS-terminated TCP entry preserves ProxyProtocol and turnOffArguments")
+        expect(fgEntry != nil && fgEntry?.isForeground == true,
+               "Foreground CLI serve entries are surfaced and marked foreground")
+
+        // Approval links and post-command confirmation
+        let approval = "\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n"
+        expect(ServeCommandBuilder.approvalURL(in: approval)?.absoluteString == "https://login.tailscale.com/f/funnel?node=abc",
+               "approval link is read from CLI output")
+        for output in ["Available on the internet:\n\nhttps://mac.example.ts.net/\n|-- proxy http://127.0.0.1:3000",
+                       "http://login.tailscale.com/f/funnel", "https://login.tailscale.com.example.com/f/funnel",
+                       "https://login.tailscale.com@example.com/f/funnel", ""] {
+            expect(ServeCommandBuilder.approvalURL(in: output) == nil, "other output is not treated as an approval link")
+        }
+        let confirmConfig = try JSONDecoder().decode(ServeConfig.self, from: Data(#"""
+        {"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"TCPForward":"127.0.0.1:22","TerminateTLS":"mac.example.ts.net"}},
+         "Web":{"mac.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}},
+                "mac.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3001"}}}},
+         "AllowFunnel":{"mac.example.ts.net:443":true,"mac.example.ts.net:10000":true},
+         "Foreground":{"s":{"TCP":{"9000":{"HTTPS":true}},"Web":{"mac.example.ts.net:9000":{"Handlers":{"/":{"Text":"x"}}}}}}}
+        """#.utf8))
+        expect(confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .https, port: 443) &&
+               confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .https, port: 8443) &&
+               confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .tlsTerminatedTCP, port: 10000),
+               "started Serve and Funnel endpoints are confirmed")
+        expect(!confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .https, port: 8443) &&
+               !confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .https, port: 9000) &&
+               !confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .tcp, port: 5432),
+               "private, foreground and missing endpoints are not confirmed")
+
+        // ServeCommandBuilder validation
+        let serveArgs = try ServeCommandBuilder.buildStartArguments(
+            funnel: false, protocolKind: .https, port: 8443, mountPath: "api", target: "http://127.0.0.1:3000"
+        )
+        expect(serveArgs == ["serve", "--bg", "--yes", "--https=8443", "--set-path=/api", "http://127.0.0.1:3000"],
+               "ServeCommandBuilder normalizes mount path and builds background serve args")
+        let funnelArgs = try ServeCommandBuilder.buildStartArguments(
+            funnel: true, protocolKind: .tlsTerminatedTCP, port: 443, mountPath: "/ignored", target: "127.0.0.1:9899", proxyProtocol: 2
+        )
+        expect(funnelArgs == ["funnel", "--bg", "--yes", "--tls-terminated-tcp=443", "--proxy-protocol=2", "127.0.0.1:9899"],
+               "ServeCommandBuilder builds Funnel TLS-TCP args with proxy protocol and omits mount path")
+        var rejectedHTTPFunnel = false
+        do { _ = try ServeCommandBuilder.buildStartArguments(funnel: true, protocolKind: .http, port: 443, mountPath: "/", target: "3000") }
+        catch ServeCommandError.unsupportedFunnelProtocol { rejectedHTTPFunnel = true }
+        var rejectedFunnelPort = false
+        do { _ = try ServeCommandBuilder.buildStartArguments(funnel: true, protocolKind: .https, port: 3000, mountPath: "/", target: "3000") }
+        catch ServeCommandError.invalidFunnelPort { rejectedFunnelPort = true }
+        var rejectedDashTarget = false
+        do { _ = try ServeCommandBuilder.buildStartArguments(funnel: false, protocolKind: .https, port: 443, mountPath: "/", target: "--evil") }
+        catch ServeCommandError.invalidTarget { rejectedDashTarget = true }
+        expect(rejectedHTTPFunnel && rejectedFunnelPort && rejectedDashTarget,
+               "ServeCommandBuilder rejects HTTP funnel, non-allowlisted funnel ports, and flag-like targets")
+
+        // Settings input validators
+        expect(ServeCommandBuilder.validateHostname("my-mac-01") == "my-mac-01" &&
+               ServeCommandBuilder.validateHostname("") == "" &&
+               ServeCommandBuilder.validateHostname("-bad") == nil &&
+               ServeCommandBuilder.validateHostname("bad host") == nil,
+               "hostname validator accepts RFC labels and empty reset, rejects invalid names")
+        expect(ServeCommandBuilder.validateRelayPort("40000") == "40000" &&
+               ServeCommandBuilder.validateRelayPort("0") == "0" &&
+               ServeCommandBuilder.validateRelayPort("") == "" &&
+               ServeCommandBuilder.validateRelayPort("70000") == nil,
+               "relay port validator accepts 0..65535 and empty disable")
+        expect(ServeCommandBuilder.validateSubnetRoutes("192.168.1.0/24, fd00::/64") == ["192.168.1.0/24", "fd00::/64"] &&
+               ServeCommandBuilder.validateSubnetRoutes("") == [] &&
+               ServeCommandBuilder.validateSubnetRoutes("192.168.1.0/33") == nil &&
+               ServeCommandBuilder.validateSubnetRoutes("not-a-cidr") == nil,
+               "subnet route validator validates IPv4 and IPv6 CIDRs strictly")
     }
 
     static func testNativeUnixHTTPTransport() throws {
@@ -574,5 +734,6 @@ struct CoreTests {
         let busOK = gotBus && receivedStates.contains(6) && sawPrefs
         evLock.unlock()
         expect(busOK, "TailscaleBusWatcher streams chunked NDJSON natively over Unix socket")
+
     }
 }
