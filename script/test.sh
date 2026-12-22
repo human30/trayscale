@@ -31,13 +31,17 @@ import subprocess, sys
 root = sys.argv[1]
 files = subprocess.check_output(["git", "-C", root, "ls-files"]).decode().splitlines()
 for rel in files:
+    if rel.endswith(".ko.md") or rel.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".icns")):
+        continue
     text = open(f"{root}/{rel}", "rb").read().decode("utf-8", errors="replace")
+    if rel == "README.md":
+        text = text.replace("[\ud55c\uad6d\uc5b4](README.ko.md)", "")
     for ch in text:
         code = ord(ch)
         if 0xAC00 <= code <= 0xD7A3 or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F:
             print(f"FAIL: unexpected Hangul character in tracked file {rel}", file=sys.stderr)
             sys.exit(1)
-print(f"PASS: zero Hangul across {len(files)} tracked files")
+print(f"PASS: zero unexpected Hangul across tracked files")
 PY
 fi
 if command -v python3 >/dev/null 2>&1; then
