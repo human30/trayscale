@@ -1,3 +1,16 @@
+# Trayscale v3.0.0 validation
+
+Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7.
+
+- `bash script/test.sh` and `bash install.sh --build-only` passed. New fixtures cover the menu layout, timer input, relay endpoints, operator and shared folder names, and automatic Exit Node checks.
+- An automated comparison of menu actions found all 52 actions from 2.8.0 in the new menu, plus 9 new ones.
+- The production menu code opened against the live daemon and listed current devices, Exit Nodes, Serve endpoints, accounts and shared folders.
+- Prevent Sleep changed the live system setting in both directions. The lid option, screen option and timer were checked against `pmset`, and the timer turned the setting off when it expired. This account can run `pmset` without a password, so the administrator prompt was not exercised.
+
+Not exercised on a live system: physically closing the lid, idle screen locking, automatic Exit Node selection, creating or changing Taildrive shares, changing the operator or relay endpoints, and removing an account.
+
+---
+
 # Trayscale v2.8.0 validation
 
 Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7. No separate record was kept for v2.7.0.

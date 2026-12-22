@@ -1307,6 +1307,40 @@ enum ServeCommandBuilder {
         return trimmed
     }
 
+    static func validateUserName(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "" }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard name.count <= 255, !name.hasPrefix("-"), name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return name
+    }
+
+    // Tailscale lowercases share names and limits their characters.
+    static func validateShareName(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_() ")
+        guard !name.isEmpty, name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return name
+    }
+
+    static func validateEndpoints(_ raw: String) -> [String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [] }
+        var validated: [String] = []
+        for part in trimmed.split(separator: ",", omittingEmptySubsequences: false) {
+            let entry = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let colon = entry.lastIndex(of: ":") else { return nil }
+            var host = String(entry[..<colon])
+            let portText = entry[entry.index(after: colon)...]
+            let bracketed = host.hasPrefix("[") && host.hasSuffix("]")
+            if bracketed { host = String(host.dropFirst().dropLast()) }
+            guard portText.utf8.allSatisfy({ (48...57).contains($0) }), let port = UInt16(portText), port > 0,
+                  bracketed == host.contains(":"), let ip = TailscaleNetworkHelpers.canonicalIP(host) else { return nil }
+            validated.append(bracketed ? "[\(ip)]:\(port)" : "\(ip):\(port)")
+        }
+        return validated
+    }
+
     static func validateSubnetRoutes(_ raw: String) -> [String]? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return [] }
@@ -1329,6 +1363,16 @@ enum ServeCommandBuilder {
         }
         return validated
     }
+}
+
+struct ExitNodeSuggestion: Decodable {
+    let id: String?
+    enum CodingKeys: String, CodingKey { case id = "ID" }
+}
+
+struct DriveShare: Decodable, Equatable {
+    let name: String
+    let path: String?
 }
 
 struct PingResult: Decodable {
@@ -2020,6 +2064,16 @@ final class TailscaleClient: Sendable {
         return try decode(Optional<TailscaleProfile>.self, from: data, label: "current profile")
     }
 
+    func driveShares(cancellation: CancellationToken? = nil) throws -> [DriveShare] {
+        let data = try request(path: "/localapi/v0/drive/shares", timeout: 5, cancellation: cancellation)
+        return try decode(Optional<[DriveShare]>.self, from: data, label: "shared folders") ?? []
+    }
+
+    func suggestExitNode(cancellation: CancellationToken? = nil) throws -> ExitNodeSuggestion {
+        let data = try request(path: "/localapi/v0/suggest-exit-node", timeout: 8, cancellation: cancellation)
+        return try decode(ExitNodeSuggestion.self, from: data, label: "Exit Node suggestion")
+    }
+
     func serveConfig(cancellation: CancellationToken? = nil) throws -> ServeConfig {
         let data = try request(path: "/localapi/v0/serve-config", timeout: 5, cancellation: cancellation)
         if data.isEmpty { return ServeConfig(tcp: nil, web: nil, allowFunnel: nil, services: nil, foreground: nil) }
@@ -2409,6 +2463,28 @@ final class TailscaleBusWatcher {
             _ = wake.wait(timeout: .now() + backoff)
             backoff = min(backoff * 2, 15)
         }
+    }
+}
+
+enum SleepTimerFormat {
+    static let maximumMinutes = 7 * 24 * 60
+
+    // Accepts minutes ("90") or hours and minutes ("1:30").
+    static func minutes(from text: String) -> Int? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count),
+              parts.allSatisfy({ (1...5).contains($0.count) && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
+        let values = parts.compactMap { Int($0) }
+        if values.count == 2 && values[1] > 59 { return nil }
+        let total = values.count == 2 ? values[0] * 60 + values[1] : values[0]
+        return (1...maximumMinutes).contains(total) ? total : nil
+    }
+
+    static func remaining(_ seconds: TimeInterval) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded(.up)))
+        let hours = minutes / 60
+        if hours == 0 { return "\(minutes)m left" }
+        return minutes % 60 == 0 ? "\(hours)h left" : "\(hours)h \(minutes % 60)m left"
     }
 }
 

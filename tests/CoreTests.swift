@@ -497,6 +497,28 @@ struct CoreTests {
         expect(fgEntry != nil && fgEntry?.isForeground == true,
                "Foreground CLI serve entries are surfaced and marked foreground")
 
+        // Prevent Sleep timer input and display
+        for (text, minutes) in [("90", 90), (" 1:30 ", 90), ("0:01", 1), ("168:00", 10080), ("1", 1)] {
+            expect(SleepTimerFormat.minutes(from: text) == minutes, "timer input \(text) is accepted")
+        }
+        for text in ["", "0", "0:00", "-5", "1:60", "1:2:3", "10081", "1.5", "2h", "999999999999", ":30"] {
+            expect(SleepTimerFormat.minutes(from: text) == nil, "timer input '\(text)' is rejected")
+        }
+        expect(SleepTimerFormat.remaining(20) == "1m left" && SleepTimerFormat.remaining(1800) == "30m left" &&
+               SleepTimerFormat.remaining(3600) == "1h left" && SleepTimerFormat.remaining(3601) == "1h 1m left",
+               "timer shows the time left rounded up to a minute")
+        expect(ServeCommandBuilder.validateEndpoints("192.0.2.1:40000, [2001:db8::1]:40000") == ["192.0.2.1:40000", "[2001:db8::1]:40000"] &&
+               ServeCommandBuilder.validateEndpoints(" ") == [], "relay endpoints accept IPv4, bracketed IPv6 and blank input")
+        for text in ["192.0.2.1", "host:40000", "2001:db8::1:40000", "192.0.2.1:0", "192.0.2.1:70000", "[192.0.2.1]:1", "192.0.2.1:1,"] {
+            expect(ServeCommandBuilder.validateEndpoints(text) == nil, "relay endpoint \(text) is rejected")
+        }
+        expect(ServeCommandBuilder.validateUserName("jane.doe") == "jane.doe" && ServeCommandBuilder.validateUserName("") == "" &&
+               ServeCommandBuilder.validateUserName("--reset") == nil && ServeCommandBuilder.validateUserName("a b") == nil,
+               "operator names reject flags and spaces")
+        expect(ServeCommandBuilder.validateShareName(" My Docs ") == "my docs" && ServeCommandBuilder.validateShareName("-x") == nil &&
+               ServeCommandBuilder.validateShareName("a/b") == nil && ServeCommandBuilder.validateShareName("") == nil,
+               "share names are normalized and reject flags and paths")
+
         // Approval links and post-command confirmation
         let approval = "\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n"
         expect(ServeCommandBuilder.approvalURL(in: approval)?.absoluteString == "https://login.tailscale.com/f/funnel?node=abc",
