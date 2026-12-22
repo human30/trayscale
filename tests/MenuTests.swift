@@ -278,7 +278,7 @@ struct MenuTests {
                "daemon loss disables connection and inbox actions")
         expect(menu.items.filter { $0.title == "Quit Trayscale" }.count == 1, "rebuilding the menu never duplicates actions")
         let visibleRows = app.fixtureMenu(status: status, preferences: prefs, routing: ready).items.filter { !$0.isHidden && !$0.isSeparatorItem }
-        expect(visibleRows.count == 10, "the connected menu keeps its top level to ten rows")
+        expect(visibleRows.count == 11, "the connected menu keeps its top level to eleven rows")
         _ = app.fixtureMenu(status: nil, preferences: nil, routing: RouteHelperStatus())
         let sleepOff = menu.item(withTitle: "Prevent Sleep")
         expect(sleepOff != nil && sleepOff?.isEnabled == true && sleepOff?.state == .off,
@@ -412,10 +412,41 @@ struct MenuTests {
                "relay endpoints, operator and admin console are reachable")
         let shareMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
                                         driveShares: [DriveShare(name: "docs", path: "/Users/Shared/docs")])
-        let shares = shareMenu.items.first { $0.title == "Taildrop" }?.submenu?.items.first { $0.title == "Shared Folders (1)" }?.submenu
+        let shares = shareMenu.items.first { $0.title.hasPrefix("Taildrive") }?.submenu
         expect(shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Stop Sharing")?.isEnabled == true &&
                shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Rename…")?.isEnabled == true &&
                shares?.item(withTitle: "Share a Folder…")?.isEnabled == true, "Taildrive folders can be shared, renamed and removed")
+        expect(shares?.item(withTitle: "Checking other devices…") != nil, "other devices show as pending before the first answer")
+        let taildrop = shareMenu.items.first { $0.title == "Taildrop" }?.submenu
+        expect(taildrop?.items.contains { $0.title.contains("Shared") || $0.title.contains("Taildrive") } == false,
+               "Taildrop contains no Taildrive actions")
+        let drives = RemoteDriveListing(tailnet: "example.com", machines: [
+            RemoteDriveMachine(name: "nas", shares: [RemoteDriveShare(name: "my docs", address: "http://100.100.100.100:8080/example.com/nas/my%20docs")], failed: false),
+            RemoteDriveMachine(name: "idle", shares: [], failed: false), RemoteDriveMachine(name: "slow", shares: [], failed: true)])
+        app.fixtureLateDrives(drives)
+        let remoteRow = shares?.item(withTitle: "my docs")
+        expect(shares?.item(withTitle: "nas") != nil && remoteRow?.isEnabled == true && remoteRow?.indentationLevel == 1 &&
+               shares?.item(withTitle: "Checking other devices…") == nil, "an open Taildrive menu fills in when devices answer")
+        expect(AppDelegate.fixtureCopyValue(remoteRow) == "http://100.100.100.100:8080/example.com/nas/my%20docs",
+               "clicking another device's folder copies its address")
+        expect(shares?.item(withTitle: "No shared folders: idle") != nil && shares?.item(withTitle: "No response: slow") != nil,
+               "devices without folders and devices that did not answer are listed separately")
+        expect(remoteRow?.submenu?.item(withTitle: "Open in Finder")?.isEnabled == true && remoteRow?.submenu?.item(withTitle: "Mount") != nil &&
+               remoteRow?.state == .off, "an unmounted folder can be opened or mounted")
+        let mountedMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready, remoteDrives: drives, driveMounts: [
+            DriveMount(address: "http://100.100.100.100:8080/example.com/nas/my%20docs/", path: "/Volumes/my docs"),
+            DriveMount(address: "http://100.100.100.100:8080/example.com/gone/old/", path: "/Volumes/old")])
+            .items.first { $0.title.hasPrefix("Taildrive") }?.submenu
+        expect(mountedMenu?.item(withTitle: "my docs")?.state == .on && mountedMenu?.item(withTitle: "my docs")?.submenu?.item(withTitle: "Eject") != nil,
+               "a mounted folder is checked and can be ejected")
+        expect(mountedMenu?.item(withTitle: "old · gone")?.submenu?.item(withTitle: "Eject")?.isEnabled == true,
+               "a mounted folder can be ejected after its device disappears")
+        let bothMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
+                                       driveShares: [DriveShare(name: "docs", path: "/Users/Shared/docs")], remoteDrives: drives)
+        expect(bothMenu.items.contains { $0.title == "Taildrive · 2 folders" }, "the Taildrive row counts local and remote folders")
+        let failedDrives = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready, remoteDriveError: "no access")
+        expect(failedDrives.items.first { $0.title == "Taildrive" }?.submenu?.item(withTitle: "Unable to check other devices")?.toolTip == "no access",
+               "a failed lookup is not shown as an empty list")
 
         // Automatic Exit Node
         let automaticRow = app.fixtureMenu(status: status, preferences: prefs, routing: ready).items

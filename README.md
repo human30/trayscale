@@ -1,4 +1,4 @@
-# Trayscale 3.0.0
+# Trayscale 3.1.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -10,9 +10,14 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
-## Unreleased
+## What's new in 3.1.0
 
-- The **Files** menu is now named **Taildrop**.
+- **Taildrop** and **Taildrive** are now separate menus, replacing **Files**.
+- **Taildrive** also lists folders that other devices share with this Mac. Click one to copy its address, or use its submenu to open it in Finder, mount it or eject it.
+- Mounting uses the WebDAV support built into macOS, so it needs no extra software, password or keychain access.
+- **Disconnect Tailscale** offers to eject mounted Taildrive folders first, because Finder can stop responding when their connection disappears.
+
+The routing helper is unchanged and does not need an update.
 
 ## What's new in 3.0.0
 
@@ -186,7 +191,9 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
 
 ### Shared Folders (Taildrive)
-- **Taildrop → Shared Folders** lists, adds, renames and removes folders shared with your tailnet. Your tailnet policy must allow this Mac to share folders, and it decides who can open them. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
+- **Taildrive** shows folders that other online devices share with this Mac, grouped by device. Click a folder to copy its address. Its submenu opens it in Finder, mounts it or ejects it, and a check mark shows that it is mounted. Mounted folders stay mounted after Trayscale quits and are not mounted again at login. The list is checked when you open the menu, at most once every 30 seconds.
+- Folders shared by this Mac are listed below. Click one to copy the address for your other devices, or use its submenu to rename it or stop sharing.
+- Your tailnet policy must allow this Mac to share or open folders, and it decides who can open each one. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
 
 ### Connection & Exit Nodes
 
@@ -248,7 +255,7 @@ Stream app logs (operation titles only; never logs paths, URLs, or CLI output):
 bash script/build_and_run.sh --logs
 ```
 
-GitHub Actions runs the tests, compiles and verifies the signed app/helper bundles, and checks `SHA256SUMS` on macOS 15 for pushes to `main` and `codex/**`, pull requests, and manual runs. It does not install the privileged service or modify system routes. [CI workflow](.github/workflows/ci.yml)
+Release DMGs are built on a Mac with `script/build_dmg.sh`; the [release workflow](.github/workflows/release.yml) is a manual alternative. GitHub Actions runs the tests, compiles and verifies the signed app/helper bundles, and checks `SHA256SUMS` on macOS 15 for pushes to `main` and `codex/**`, pull requests, and manual runs. It does not install the privileged service or modify system routes. [CI workflow](.github/workflows/ci.yml)
 
 Passing those checks establishes build and fixture-test coverage. Actual traffic through an Exit Node, IPv6 coverage, DNS, sleep/wake, and Wi-Fi changes require the separate [real-network validation checklist](docs/managed-exit-routing.md#validation).
 
