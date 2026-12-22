@@ -146,15 +146,19 @@ struct MenuTests {
             menu.items.first { $0.title.hasPrefix(prefix) }?.submenu
         }
         expect(menu.item(withTitle: "Disconnect Tailscale")?.isEnabled == true, "connected menu enables disconnect")
-        expect(menu.item(withTitle: "Refresh Status")?.isEnabled == true, "opening the menu leaves manual refresh available")
-        expect(menu.item(withTitle: "Refresh Status")?.keyEquivalent == "r" &&
-               menu.item(withTitle: "Refresh Status")?.image != nil, "refresh has a keyboard shortcut and a native symbol")
-        let send = submenu("Send Files via Taildrop")
-        expect(send?.items.count == 3 && send?.items.first?.title.contains("beta") == true,
+        expect(submenu("Settings")?.item(withTitle: "Refresh Status")?.isEnabled == true, "opening the menu leaves manual refresh available")
+        expect(submenu("Settings")?.item(withTitle: "Refresh Status")?.keyEquivalent == "r" &&
+               submenu("Settings")?.item(withTitle: "Refresh Status")?.image != nil, "refresh has a keyboard shortcut and a native symbol")
+        let shortcut = menu.item(withTitle: "Refresh Status")
+        expect(shortcut?.isHidden == true && shortcut?.allowsKeyEquivalentWhenHidden == true && shortcut?.keyEquivalent == "r",
+               "Command-R works from the top level without a visible row")
+        let send = submenu("Files")
+        let recipients = (send?.items ?? []).filter { $0.representedObject is TransferTarget || $0.title.contains("missing") }
+        expect(recipients.count == 3 && recipients.first?.title.contains("beta") == true,
                "Taildrop lists own devices only and puts online peers first")
         expect(send?.items.first { $0.title.contains("missing") }?.isEnabled == false,
                "addressless peers are disabled in the send menu")
-        let devices = submenu("Network Devices")
+        let devices = submenu("Devices")
         let other = devices?.items.first { $0.title.contains("other") }?.submenu
         // NSMenu.update() only validates auto-enabled items. Opening a
         // dynamic menu asks its attached delegate to populate it.
@@ -267,12 +271,15 @@ struct MenuTests {
         expect(submenu("Exit Node")?.item(withTitle: "beta")?.isEnabled == false,
                "advertising and selecting an exit remain mutually exclusive")
         _ = app.fixtureMenu(status: nil, preferences: nil, routing: RouteHelperStatus())
-        expect(submenu("Network Devices") == nil && submenu("Exit Node") == nil &&
+        expect(submenu("Devices") == nil && submenu("Exit Node") == nil && submenu("Files") != nil && submenu("Settings") != nil &&
                submenu("Managed Exit Routing") != nil, "daemon loss removes stale devices but preserves helper access")
         expect(menu.item(withTitle: "Connect Tailscale")?.isEnabled == false &&
-               menu.item(withTitle: "Check Inbox Now")?.isEnabled == false,
+               submenu("Files")?.item(withTitle: "Check Inbox Now")?.isEnabled == false,
                "daemon loss disables connection and inbox actions")
         expect(menu.items.filter { $0.title == "Quit Trayscale" }.count == 1, "rebuilding the menu never duplicates actions")
+        let visibleRows = app.fixtureMenu(status: status, preferences: prefs, routing: ready).items.filter { !$0.isHidden && !$0.isSeparatorItem }
+        expect(visibleRows.count == 10, "the connected menu keeps its top level to ten rows")
+        _ = app.fixtureMenu(status: nil, preferences: nil, routing: RouteHelperStatus())
         let sleepOff = menu.item(withTitle: "Prevent Sleep")
         expect(sleepOff != nil && sleepOff?.isEnabled == true && sleepOff?.state == .off,
                "Prevent Sleep stays enabled even when daemon is unavailable")
@@ -280,6 +287,19 @@ struct MenuTests {
         let sleepOn = sleepOnMenu.item(withTitle: "Prevent Sleep")
         expect(sleepOn?.state == .on && sleepOnMenu.items.filter { $0.title == "Prevent Sleep" }.count == 1,
                "Prevent Sleep renders as a single checked menu row when active")
+        let sleepOptions = sleepOn?.submenu
+        expect(sleepOn?.action != nil && sleepOptions?.item(withTitle: "Turn Off")?.isEnabled == true &&
+               sleepOptions?.item(withTitle: "Stay Awake With Lid Closed") != nil &&
+               sleepOptions?.item(withTitle: "Keep Screen On (No Auto-Lock)") != nil &&
+               sleepOptions?.item(withTitle: "Never")?.state == .on &&
+               sleepOptions?.items.filter { $0.title.hasPrefix("After ") }.count == 5 &&
+               sleepOptions?.item(withTitle: "Custom Time…")?.isEnabled == true,
+               "Prevent Sleep toggles from its row and offers lid, screen and timer options")
+        let timedMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready, preventSleep: true,
+                                        sleepTimerEnd: Date().addingTimeInterval(65 * 60 - 1))
+        let timed = timedMenu.items.first { $0.title.hasPrefix("Prevent Sleep") }
+        expect(timed?.title == "Prevent Sleep · 1h 5m left" && timed?.submenu?.item(withTitle: "Never")?.state == .off,
+               "a running timer shows the time left")
         let sleepBusyMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready, preventSleep: false, sleepToggleInFlight: true)
         let sleepBusy = sleepBusyMenu.item(withTitle: "Updating Prevent Sleep…")
         expect(sleepBusy != nil && sleepBusy?.isEnabled == false,
@@ -366,23 +386,56 @@ struct MenuTests {
                emptyServeSub?.item(withTitle: "Reset All Serve & Funnel…")?.isEnabled == false,
                "empty Serve config shows empty notice and disables Reset All")
 
-        let settingsSub = richMenu.items.first { $0.title == "Tailscale Settings" }?.submenu
+        let settingsSub = richMenu.items.first { $0.title == "Settings" }?.submenu
+        let routesSub = settingsSub?.item(withTitle: "Routes & Relay")?.submenu
+        let deviceSub = settingsSub?.item(withTitle: "Device & Updates")?.submenu
+        let accountSub = richMenu.items.first { $0.title.hasPrefix("Account") }?.submenu
         expect(settingsSub?.item(withTitle: "Shields Up (Block Incoming)")?.state == .on &&
                settingsSub?.item(withTitle: "Tailscale SSH Server")?.state == .on &&
-               settingsSub?.item(withTitle: "Web Client (Port 5252)")?.state == .on &&
-               settingsSub?.item(withTitle: "Open Web Client…") != nil,
+               deviceSub?.item(withTitle: "Web Client (Port 5252)")?.state == .on &&
+               deviceSub?.item(withTitle: "Open Web Client…") != nil,
                "expanded Tailscale Settings reflects security toggles and shows Open Web Client when enabled")
-        expect(settingsSub?.item(withTitle: "Advertise Subnet Routes (1)…")?.state == .on &&
-               settingsSub?.item(withTitle: "Advertise as App Connector")?.state == .on &&
-               settingsSub?.item(withTitle: "Device Hostname · studio-mac…") != nil &&
-               settingsSub?.item(withTitle: "Account Nickname · Home…") != nil &&
-               settingsSub?.item(withTitle: "Relay Server Port · 40000…")?.state == .on &&
-               settingsSub?.item(withTitle: "Check for Tailscale Updates")?.state == .on &&
-               settingsSub?.item(withTitle: "Auto-Update Tailscale")?.state == .on &&
-               settingsSub?.item(withTitle: "Force Re-authenticate…")?.isEnabled == true &&
-               settingsSub?.item(withTitle: "Add Another Account…")?.isEnabled == true &&
-               settingsSub?.item(withTitle: "Log Out…")?.isEnabled == true,
+        expect(routesSub?.item(withTitle: "Advertise Subnet Routes (1)…")?.state == .on &&
+               routesSub?.item(withTitle: "Advertise as App Connector")?.state == .on &&
+               deviceSub?.item(withTitle: "Device Hostname · studio-mac…") != nil &&
+               accountSub?.item(withTitle: "Account Nickname · Home…") != nil &&
+               routesSub?.item(withTitle: "Relay Server Port · 40000…")?.state == .on &&
+               deviceSub?.item(withTitle: "Check for Tailscale Updates")?.state == .on &&
+               deviceSub?.item(withTitle: "Auto-Update Tailscale")?.state == .on &&
+               accountSub?.item(withTitle: "Force Re-authenticate…")?.isEnabled == true &&
+               accountSub?.item(withTitle: "Add Another Account…")?.isEnabled == true &&
+               accountSub?.item(withTitle: "Log Out…")?.isEnabled == true,
                "expanded Tailscale Settings exposes full terminal-free configuration controls")
+        expect(routesSub?.item(withTitle: "Relay Static Endpoints…")?.isEnabled == true &&
+               deviceSub?.item(withTitle: "Operator User…")?.isEnabled == true &&
+               accountSub?.item(withTitle: "Open Admin Console…")?.isEnabled == true,
+               "relay endpoints, operator and admin console are reachable")
+        let shareMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
+                                        driveShares: [DriveShare(name: "docs", path: "/Users/Shared/docs")])
+        let shares = shareMenu.items.first { $0.title == "Files" }?.submenu?.items.first { $0.title == "Shared Folders (1)" }?.submenu
+        expect(shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Stop Sharing")?.isEnabled == true &&
+               shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Rename…")?.isEnabled == true &&
+               shares?.item(withTitle: "Share a Folder…")?.isEnabled == true, "Taildrive folders can be shared, renamed and removed")
+
+        // Automatic Exit Node
+        let automaticRow = app.fixtureMenu(status: status, preferences: prefs, routing: ready).items
+            .first { $0.title.hasPrefix("Exit Node") }?.submenu?.item(withTitle: "Automatic (Best Available)")
+        expect(automaticRow?.isEnabled == true, "automatic Exit Node selection is available when the helper is ready")
+        let blockedRow = app.fixtureMenu(status: status, preferences: prefs, routing: RouteHelperStatus()).items
+            .first { $0.title.hasPrefix("Exit Node") }?.submenu?.item(withTitle: "Automatic (Best Available)")
+        expect(blockedRow?.isEnabled == false, "automatic selection needs the routing helper")
+        let autoPrefs = try decoder.decode(DaemonPreferences.self, from: Data(#"{"WantRunning":true,"AutoExitNode":"any"}"#.utf8))
+        let autoRow = app.fixtureMenu(status: status, preferences: autoPrefs, routing: active).items
+            .first { $0.title.hasPrefix("Exit Node") }?.submenu?.item(withTitle: "Automatic (Best Available)")
+        expect(autoRow?.state == .on && autoRow?.isEnabled == false, "an automatic selection is shown as the current choice")
+        let automatic = AutomaticExitChoice(localID: "self", previous: nil)
+        func suggestion(_ json: String) throws -> ExitNodeSuggestion { try decoder.decode(ExitNodeSuggestion.self, from: Data(json.utf8)) }
+        let resolved = try automatic.resolve(suggestion: suggestion(#"{"ID":"node-b"}"#), status: status, preferences: prefs)
+        expect(resolved.target.peerID == "node-b", "the recommended device goes through the normal Exit Node checks")
+        for (json, live) in [(#"{"ID":"unknown"}"#, prefs), (#"{}"#, prefs), (#"{"ID":"node-b"}"#, selected)] {
+            let refused = (try? automatic.resolve(suggestion: suggestion(json), status: status, preferences: live)) == nil
+            expect(refused, "an unusable recommendation or changed selection is refused")
+        }
         if failures > 0 { exit(1) }
         print("All menu checks passed.")
     }

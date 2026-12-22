@@ -1,5 +1,6 @@
 import Cocoa
 import Darwin
+import IOKit.pwr_mgt
 import OSLog
 import UserNotifications
 
@@ -198,7 +199,7 @@ private struct ReceiveOutcome {
 }
 
 private enum RoutingControlMode: Equatable {
-    case ordinary, selectExitNode(ExitChoice), clearExitNode, disableAfterClear
+    case ordinary, selectExitNode(ExitChoice), selectAutomaticExit(AutomaticExitChoice), clearExitNode, disableAfterClear
 }
 
 // Identify the saved selection, including auto-exit mode. The display name
@@ -280,6 +281,25 @@ struct ExitChoice: Equatable {
         guard helper.enabled, ready, (-1...5).contains(Date().timeIntervalSince1970 - helper.updatedAt) else {
             throw RouteHelperClientError.notPrepared("The IPv4 route check is no longer current. Check Managed Exit Routing and try again.")
         }
+    }
+}
+
+// Automatic selection runs the same checks as a manual one, against the device
+// the daemon currently recommends, before handing the choice to the daemon.
+struct AutomaticExitChoice: Equatable {
+    let localID: String
+    let previous: ExitSelection?
+
+    func resolve(suggestion: ExitNodeSuggestion, status: TailscaleStatus, preferences: DaemonPreferences) throws -> ExitChoice {
+        guard ExitSelection(preferences) == previous, status.selfNode?.id == localID else {
+            throw RouteHelperClientError.notPrepared("The Exit Node or connection changed. Reopen the menu and try again.")
+        }
+        guard let id = suggestion.id, !id.isEmpty,
+              let peer = status.peer?.values.first(where: { $0.id == id }),
+              let choice = ExitChoice(peer: peer, localID: localID, preferences: preferences) else {
+            throw RouteHelperClientError.notPrepared("Tailscale has no usable Exit Node to recommend right now.")
+        }
+        return choice
     }
 }
 
@@ -676,6 +696,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let autoReceiveKey = "TaildropAutoReceiveEnabled"
     private let downloadDirectoryKey = "TaildropDownloadDirectory"
     private let routingEnabledCacheKey = "ManagedRoutingLastKnownEnabled"
+    private let sleepLidKey = "PreventSleepWithLidClosed"
+    private let sleepDisplayKey = "PreventSleepKeepsDisplayOn"
+    private let sleepTimerEndKey = "PreventSleepTimerEnd"
     private var statusItem: NSStatusItem!
     private let mainMenu = NSMenu()
     private var openMenu: NSMenu?
@@ -737,6 +760,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusRefresh = StatusRefreshQueue()
     private var lastIcon: MenuBarIconKey?
     private var preventSleepEnabled = false
+    // The system-wide pmset setting. It outlives this app; the assertions do not.
+    private var lidSleepDisabled = false
+    private var sleepAssertions: [IOPMAssertionID] = []
+    private var sleepTimerEnd: Date?
+    private var sleepTimerMinutes: Int?
+    private var sleepTimer: Timer?
+    private var driveShares: [DriveShare]?
     private var sleepRefreshInFlight = false
     private var sleepToggleInFlight = false
     private var sleepStateGeneration = 0
@@ -959,6 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher?.reconnect()
         refreshStatus()
         refreshSleepPrevention()
+        sleepTimerFired()
         refreshRoutingHelper(force: true)
         schedulePeriodicRefresh()
     }
@@ -1092,6 +1123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastServeRefresh = nil
         serveConfig = nil
         serveError = nil
+        driveShares = nil
         pingCache.removeAll()
         stopInboxWait()
     }
@@ -1137,12 +1169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let currentClient = client!
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Result { try currentClient.serveConfig() }
+            let shares = try? currentClient.driveShares()
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 guard self.serveRefresh.finish() != nil else {
                     self.refreshServeConfig(force: true)
                     return
                 }
+                self.driveShares = shares
                 switch result {
                 case .success(let config):
                     self.serveConfig = config
@@ -1554,19 +1588,226 @@ private extension AppDelegate {
                 guard !self.terminating, !self.sleepToggleInFlight,
                       self.sleepStateGeneration == generation,
                       let parsed else { return }
-                if self.preventSleepEnabled != parsed {
-                    self.preventSleepEnabled = parsed
-                    self.updateIcon()
-                    self.updateOpenMainMenu()
-                }
+                self.observeLidSetting(parsed)
             }
         }
     }
 
-    @objc func toggleSleepPrevention() { setSleepPrevention(!preventSleepEnabled) }
+    private var sleepLidOption: Bool {
+        defaults.object(forKey: sleepLidKey) == nil || defaults.bool(forKey: sleepLidKey)
+    }
 
-    func setSleepPrevention(_ target: Bool, completion: ((Bool) -> Void)? = nil) {
+    // Follow changes made by another app, and pick up a setting that was left on
+    // when Trayscale last quit, including the rest of its timer.
+    func observeLidSetting(_ observed: Bool) {
+        let previous = lidSleepDisabled
+        lidSleepDisabled = observed
+        if observed && !preventSleepEnabled {
+            let saved = defaults.object(forKey: sleepTimerEndKey) as? Date
+            beginSleepPrevention(until: saved, minutes: nil)
+        } else if !observed && previous && preventSleepEnabled {
+            endSleepPrevention()
+        } else if !observed && !preventSleepEnabled {
+            defaults.removeObject(forKey: sleepTimerEndKey)
+        }
+        if observed != previous { sleepStateChanged() }
+    }
+
+    private func sleepStateChanged() {
+        updateIcon()
+        updateOpenMainMenu()
+    }
+
+    private func updateSleepAssertions() {
+        sleepAssertions.forEach { IOPMAssertionRelease($0) }
+        sleepAssertions = []
+        guard preventSleepEnabled else { return }
+        var types = [kIOPMAssertionTypePreventUserIdleSystemSleep]
+        if defaults.bool(forKey: sleepDisplayKey) { types.append(kIOPMAssertionTypePreventUserIdleDisplaySleep) }
+        for type in types {
+            var id = IOPMAssertionID(0)
+            let result = IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                     "Trayscale Prevent Sleep" as CFString, &id)
+            if result == kIOReturnSuccess { sleepAssertions.append(id) }
+            else { notify("Prevent Sleep Is Incomplete", "macOS did not accept the request to keep this Mac awake (\(result)).") }
+        }
+    }
+
+    private func beginSleepPrevention(until end: Date?, minutes: Int?) {
+        preventSleepEnabled = true
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerEnd = end
+        sleepTimerMinutes = end == nil ? nil : minutes
+        if let end {
+            defaults.set(end, forKey: sleepTimerEndKey)
+            // Common modes keep the timer running while a menu or alert is open.
+            let timer = Timer(fireAt: end, interval: 0, target: self, selector: #selector(sleepTimerFired), userInfo: nil, repeats: false)
+            RunLoop.main.add(timer, forMode: .common)
+            sleepTimer = timer
+        } else {
+            defaults.removeObject(forKey: sleepTimerEndKey)
+        }
+        updateSleepAssertions()
+        sleepStateChanged()
+    }
+
+    private func endSleepPrevention() {
+        preventSleepEnabled = false
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerEnd = nil
+        sleepTimerMinutes = nil
+        defaults.removeObject(forKey: sleepTimerEndKey)
+        updateSleepAssertions()
+        sleepStateChanged()
+    }
+
+    @objc func toggleSleepPrevention() {
+        if preventSleepEnabled { stopSleepPrevention() } else { startSleepPrevention(minutes: nil) }
+    }
+
+    func startSleepPrevention(minutes: Int?) {
         guard !terminating, !sleeping, !sleepToggleInFlight else { return }
+        let begin = { [weak self] in
+            guard let self else { return }
+            let end = minutes.map { Date().addingTimeInterval(TimeInterval($0 * 60)) }
+            self.beginSleepPrevention(until: end, minutes: minutes)
+            let lid = self.lidSleepDisabled ? "This Mac stays awake with the lid closed" : "This Mac stays awake while the lid is open"
+            let limit = end.map { " until \(DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short))." } ?? " until you turn it off."
+            self.notify("Prevent Sleep Is On", lid + limit)
+            if end != nil && self.lidSleepDisabled { self.warnIfTimerNeedsAdministrator() }
+        }
+        // While on, keep the lid behavior already in effect. A new timer must not change it.
+        guard preventSleepEnabled ? lidSleepDisabled : sleepLidOption else { begin(); return }
+        setLidSleepDisabled(true) { if $0 { begin() } }
+    }
+
+    func stopSleepPrevention(completion: ((Bool) -> Void)? = nil) {
+        guard lidSleepDisabled else {
+            endSleepPrevention()
+            completion?(true)
+            return
+        }
+        setLidSleepDisabled(false) { [weak self] succeeded in
+            if succeeded { self?.endSleepPrevention() }
+            completion?(succeeded)
+        }
+    }
+
+    private func warnIfTimerNeedsAdministrator() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let check = ProcessExecutor.shared.run(executable: "/usr/bin/sudo",
+                                                   arguments: ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "0"], timeout: 5)
+            guard !check.succeeded, !check.cancelled else { return }
+            DispatchQueue.main.async {
+                self?.notify("The Timer Will Need Your Approval",
+                             "macOS asks for an administrator when the timer ends. This Mac stays awake with the lid closed until you approve.")
+            }
+        }
+    }
+
+    @objc func sleepTimerFired() {
+        guard !terminating, !sleeping, preventSleepEnabled, let end = sleepTimerEnd, end.timeIntervalSinceNow <= 1 else { return }
+        guard !sleepToggleInFlight else {
+            perform(#selector(sleepTimerFired), with: nil, afterDelay: 5, inModes: [.common])
+            return
+        }
+        stopSleepPrevention { [weak self] succeeded in
+            guard let self else { return }
+            if succeeded {
+                self.notify("Prevent Sleep Timer Ended", "This Mac can sleep normally again.")
+            } else {
+                self.beginSleepPrevention(until: nil, minutes: nil)
+                self.notify("Prevent Sleep Is Still On", "The timer ended, but macOS did not turn the setting off. Turn off Prevent Sleep from the menu.")
+            }
+        }
+    }
+
+    @objc func startSleepTimer(_ sender: NSMenuItem) {
+        startSleepPrevention(minutes: (sender.representedObject as? NSNumber)?.intValue)
+    }
+
+    @objc func promptSleepTimer() {
+        guard let input = promptTextInput(
+            title: "Prevent Sleep For",
+            message: "Enter minutes, or hours and minutes such as 1:30. The maximum is 7 days.",
+            placeholder: "90 or 1:30",
+            initialValue: "",
+            confirmTitle: "Start"
+        ) else { return }
+        guard let minutes = SleepTimerFormat.minutes(from: input) else {
+            notify("Invalid Time", "Enter a time between 1 minute and 7 days, such as 90 or 1:30.")
+            return
+        }
+        startSleepPrevention(minutes: minutes)
+    }
+
+    @objc func toggleSleepLidOption() {
+        guard preventSleepEnabled else {
+            defaults.set(!sleepLidOption, forKey: sleepLidKey)
+            return
+        }
+        let next = !lidSleepDisabled
+        setLidSleepDisabled(next) { [weak self] succeeded in
+            guard let self, succeeded else { return }
+            self.defaults.set(next, forKey: self.sleepLidKey)
+            if next && self.sleepTimerEnd != nil { self.warnIfTimerNeedsAdministrator() }
+        }
+    }
+
+    @objc func toggleSleepDisplayOption() {
+        defaults.set(!defaults.bool(forKey: sleepDisplayKey), forKey: sleepDisplayKey)
+        updateSleepAssertions()
+    }
+
+    func appendSleepMenu(to menu: NSMenu) {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let ready = !sleepToggleInFlight
+        sub.addItem(item(preventSleepEnabled ? "Turn Off" : "Turn On", #selector(toggleSleepPrevention), enabled: ready))
+        sub.addItem(.separator())
+        let lid = item("Stay Awake With Lid Closed", #selector(toggleSleepLidOption), enabled: ready)
+        lid.state = (preventSleepEnabled ? lidSleepDisabled : sleepLidOption) ? .on : .off
+        lid.toolTip = "Uses the system setting pmset disablesleep, which may need an administrator and stays on after Trayscale quits."
+        sub.addItem(lid)
+        let display = item("Keep Screen On (No Auto-Lock)", #selector(toggleSleepDisplayOption))
+        display.state = defaults.bool(forKey: sleepDisplayKey) ? .on : .off
+        display.toolTip = "Stops the screen from turning off or locking while idle. Closing the lid or locking it yourself still locks this Mac."
+        sub.addItem(display)
+        sub.addItem(.separator())
+        sub.addItem(item("Turn Off Automatically"))
+        let never = item("Never", #selector(startSleepTimer(_:)), enabled: ready)
+        never.state = preventSleepEnabled && sleepTimerEnd == nil ? .on : .off
+        sub.addItem(never)
+        let presets = [(30, "After 30 Minutes"), (60, "After 1 Hour"), (120, "After 2 Hours"), (240, "After 4 Hours"), (480, "After 8 Hours")]
+        for (minutes, title) in presets {
+            let entry = item(title, #selector(startSleepTimer(_:)), enabled: ready)
+            entry.representedObject = NSNumber(value: minutes)
+            entry.state = sleepTimerEnd != nil && sleepTimerMinutes == minutes ? .on : .off
+            entry.toolTip = "Turns Prevent Sleep on now and off when the time is up. Keep Trayscale running until then."
+            sub.addItem(entry)
+        }
+        let custom = item("Custom Time…", #selector(promptSleepTimer), enabled: ready)
+        custom.state = sleepTimerEnd != nil && !presets.contains { $0.0 == sleepTimerMinutes } ? .on : .off
+        sub.addItem(custom)
+
+        var title = sleepToggleInFlight ? "Updating Prevent Sleep…" : "Prevent Sleep"
+        if ready, preventSleepEnabled, let end = sleepTimerEnd {
+            title += " · \(SleepTimerFormat.remaining(end.timeIntervalSinceNow))"
+        }
+        // Clicking the row toggles it; pointing at it shows the options.
+        appendRoot(title, submenu: sub, to: menu, symbol: preventSleepEnabled ? "cup.and.saucer.fill" : "cup.and.saucer",
+                   action: ready ? #selector(toggleSleepPrevention) : nil,
+                   toolTip: "Click to turn on or off. You can also right-click the menu bar icon.")
+        menu.items.last?.state = preventSleepEnabled ? .on : .off
+        menu.items.last?.isEnabled = ready
+    }
+
+    // Changes only the system-wide lid setting. The completion always runs unless
+    // the app is quitting, and reports whether the requested value is in effect.
+    private func setLidSleepDisabled(_ target: Bool, completion: @escaping (Bool) -> Void) {
+        guard !terminating, !sleeping, !sleepToggleInFlight else { completion(false); return }
         let value = target ? "1" : "0"
         sleepToggleInFlight = true
         sleepStateGeneration += 1
@@ -1604,13 +1845,8 @@ private extension AppDelegate {
                 guard let self, !self.terminating else { return }
                 self.sleepToggleInFlight = false
                 let succeeded = finalResult?.succeeded ?? true
-                if let finalState {
-                    self.preventSleepEnabled = finalState
-                } else if succeeded {
-                    self.preventSleepEnabled = target
-                }
-                self.updateIcon()
-                self.updateOpenMainMenu()
+                if let finalState { self.lidSleepDisabled = finalState }
+                else if succeeded { self.lidSleepDisabled = target }
                 if let result = finalResult, !result.succeeded {
                     let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !result.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
@@ -1627,13 +1863,9 @@ private extension AppDelegate {
                 } else if let finalState, finalState != target {
                     self.notify("Sleep Prevention Unchanged",
                                 "macOS still reports SleepDisabled=\(finalState ? 1 : 0) after running pmset.")
-                } else if target {
-                    self.notify("Prevent Sleep Is On",
-                                "This Mac stays awake with the lid closed, even after Trayscale quits, until you turn it off.")
-                } else if alreadySet {
-                    self.notify("Prevent Sleep Is Off", "The setting had already been turned off outside Trayscale.")
                 }
-                completion?(succeeded && self.preventSleepEnabled == target)
+                completion(succeeded && self.lidSleepDisabled == target)
+                self.sleepStateChanged()
             }
         }
     }
@@ -1675,17 +1907,14 @@ private extension AppDelegate {
         else { headline = running ? "Connected" + (ip.map { " · \($0)" } ?? "") : "Disconnected · \(status?.backendState ?? "Unknown")" }
         let stateSymbol = daemonReachable && running ? "checkmark.circle.fill" :
             (!daemonReachable && statusRefresh.inFlight ? "ellipsis.circle" : "minus.circle")
-        menu.addItem(item(headline, symbol: stateSymbol))
+        let headlineItem = item(headline, daemonReachable && running && ip != nil ? #selector(copyMenuValue(_:)) : nil, symbol: stateSymbol)
+        headlineItem.representedObject = ip.map { CopyPayload(label: "Tailscale IP", value: $0) }
+        headlineItem.toolTip = headlineItem.isEnabled ? "Click to copy this Mac's Tailscale IP" : nil
+        menu.addItem(headlineItem)
         let toggle = item(controlToken == nil ? (running ? "Disconnect Tailscale" : "Connect Tailscale") : (controlStatusLabel ?? "Updating settings…"),
                           #selector(toggleConnection), enabled: daemonReachable && controlToken == nil && !routingCommandInFlight,
                           symbol: "power")
         menu.addItem(toggle)
-        let sleepItem = item(sleepToggleInFlight ? "Updating Prevent Sleep…" : "Prevent Sleep",
-                             #selector(toggleSleepPrevention), enabled: !sleepToggleInFlight,
-                             symbol: preventSleepEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
-        sleepItem.state = preventSleepEnabled ? .on : .off
-        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Stays on after Trayscale quits. Right-click the menu bar icon to toggle."
-        menu.addItem(sleepItem)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
             menu.items.last?.toolTip = "Sign in at \(url.host ?? "Tailscale")"
@@ -1700,19 +1929,28 @@ private extension AppDelegate {
             }
             appendRoot("Health Warnings (\(warnings.count))", submenu: healthMenu, to: menu, symbol: "exclamationmark.triangle")
         }
+        if hasConnectionProblem {
+            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics), symbol: "exclamationmark.triangle"))
+        }
+        if !sends.isEmpty || receiveToken != nil {
+            let transfers = NSMenu()
+            transfers.autoenablesItems = false
+            for (id, value) in sends.sorted(by: { $0.value.0 < $1.value.0 }) {
+                let cancel = item("Cancel Send to \(cleanLabel(value.0))", #selector(cancelSend(_:)))
+                cancel.representedObject = id.uuidString
+                transfers.addItem(cancel)
+            }
+            if receiveToken != nil { transfers.addItem(item("Cancel Current Receive", #selector(cancelReceive))) }
+            appendRoot("Active Transfers", submenu: transfers, to: menu)
+        }
+        appendSleepMenu(to: menu)
         menu.addItem(.separator())
 
         if daemonReachable && running {
-            if let selfNode = status?.selfNode {
-                appendThisDeviceMenu(selfNode, to: menu)
-            }
-            appendNetworkDevicesMenu(to: menu)
-            menu.addItem(.separator())
+            appendDevicesMenu(to: menu)
 
             let exitMenu = NSMenu()
             exitMenu.autoenablesItems = false
-            appendRoutingMenu(to: exitMenu)
-            exitMenu.addItem(.separator())
             let exitNodes = peers.filter { $0.exitNodeOption == true }.sorted { lhs, rhs in
                 let lActive = lhs.exitNode == true
                 let rActive = rhs.exitNode == true
@@ -1739,6 +1977,17 @@ private extension AppDelegate {
             exitMenu.addItem(.separator())
             if exitNodes.isEmpty {
                 exitMenu.addItem(item("No Exit Nodes available on this tailnet"))
+            }
+            if !exitNodes.isEmpty {
+                let automaticOn = preferences?.autoExitNode?.isEmpty == false
+                let usable = exitNodes.contains { ExitChoice(peer: $0, localID: status?.selfNode?.id, preferences: preferences) != nil }
+                let automatic = item("Automatic (Best Available)", #selector(selectAutomaticExit(_:)),
+                                     enabled: usable && helperReady && !automaticOn && controlToken == nil && !routingCommandInFlight)
+                automatic.representedObject = status?.selfNode?.id.map { AutomaticExitChoice(localID: $0, previous: ExitSelection(preferences)) }
+                automatic.state = automaticOn ? .on : .off
+                automatic.toolTip = helperReady ? "Tailscale picks the Exit Node and may switch it as conditions change."
+                    : "Open Managed Exit Routing and wait for the helper to be ready."
+                exitMenu.addItem(automatic)
             }
             for peer in exitNodes {
                 let title = cleanLabel(peer.exitNodeLabel) + ((peer.online ?? false) ? "" : " · Offline")
@@ -1768,6 +2017,8 @@ private extension AppDelegate {
                 exitMenu.addItem(entry)
             }
             exitMenu.addItem(.separator())
+            exitMenu.addItem(egressMenuItem())
+            appendRoutingMenu(to: exitMenu)
             let lan = item(managedRoutingEnabled ? "Existing LAN Routes Preserved" : "Allow Local LAN Access", #selector(toggleLANAccess),
                            enabled: !managedRoutingEnabled && controlToken == nil && !routingCommandInFlight && preferences?.exitNodeAllowLANAccess != nil && preferences?.hasExitNode == true)
             lan.state = managedRoutingEnabled ? .off : (preferences?.exitNodeAllowLANAccess == true ? .on : .off)
@@ -1775,7 +2026,6 @@ private extension AppDelegate {
                 ? "Managed routing preserves existing LAN and other specific routes. This mode does not enforce LAN blocking."
                 : (preferenceError ?? "Changes the daemon's LAN preference without modifying the selected Exit Node.")
             exitMenu.addItem(lan)
-            exitMenu.addItem(.separator())
             let pending = advertising && status?.selfNode?.exitNodeOption == false
             let canToggleAdvertise = (advertising || !hasSelectedExit) && controlToken == nil && !routingCommandInFlight && preferences != nil
             let advertise = item(pending ? "Advertise as Exit Node · Pending Approval" : "Advertise as Exit Node",
@@ -1785,8 +2035,6 @@ private extension AppDelegate {
                 advertise.toolTip = "Clear the selected Exit Node before advertising this Mac as an Exit Node."
             }
             exitMenu.addItem(advertise)
-            exitMenu.addItem(.separator())
-            exitMenu.addItem(egressMenuItem())
             let exitName = active.map { cleanLabel($0.displayName) } ??
                 (preferences?.hasExitNode == true ? "Selected" : (prefsReady ? "None" : "Unknown"))
             var exitRootTitle = "Exit Node · \(exitName)"
@@ -1797,67 +2045,89 @@ private extension AppDelegate {
             }
             appendRoot(exitRootTitle, submenu: exitMenu, to: menu, symbol: "arrow.up.right.circle")
             appendServeAndFunnelMenu(to: menu)
-            menu.addItem(.separator())
-
-            let sendMenu = NSMenu()
-            sendMenu.autoenablesItems = false
-            if ownPeers.isEmpty { sendMenu.addItem(item("No eligible devices on your account")) }
-            for peer in ownPeers {
-                let reason = peer.sendUnavailableReason
-                let entry = item(peerMenuTitle(peer), #selector(selectFiles(_:)), enabled: reason == nil)
-                entry.representedObject = peer.transferTarget
-                entry.toolTip = reason ?? peer.primaryAddress
-                sendMenu.addItem(entry)
-            }
-            appendRoot("Send Files via Taildrop", submenu: sendMenu, to: menu, symbol: "paperplane")
         } else {
             appendRoutingMenu(to: menu)
-            menu.addItem(.separator())
         }
+        appendFilesMenu(to: menu)
+        menu.addItem(.separator())
+        appendAccountMenu(to: menu)
+        appendSettingsMenu(to: menu)
 
-        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive), symbol: "arrow.down.circle")
-        auto.state = autoReceiveEnabled ? .on : .off
-        menu.addItem(auto)
-        menu.addItem(item(receiveToken == nil ? "Check Inbox Now" : "Receiving · Check Again When Done",
-                          #selector(receiveNow), enabled: daemonReachable && running, symbol: "tray"))
-        menu.addItem(item("Open Download Folder", #selector(openDownloadDirectory), symbol: "folder"))
-        menu.items.last?.toolTip = downloadDirectory.path
-        menu.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil,
-                          symbol: "folder.badge.gearshape"))
-        if !sends.isEmpty || receiveToken != nil {
-            let transfers = NSMenu()
-            transfers.autoenablesItems = false
-            for (id, value) in sends.sorted(by: { $0.value.0 < $1.value.0 }) {
-                let cancel = item("Cancel Send to \(cleanLabel(value.0))", #selector(cancelSend(_:)))
-                cancel.representedObject = id.uuidString
-                transfers.addItem(cancel)
-            }
-            if receiveToken != nil { transfers.addItem(item("Cancel Current Receive", #selector(cancelReceive))) }
-            appendRoot("Active Transfers", submenu: transfers, to: menu)
-        }
-        menu.addItem(.separator())
-        if daemonReachable {
-            appendSettingsAndAccountsMenu(to: menu)
-        }
-        menu.addItem(item("Open Admin Console…", #selector(openAdminConsole), symbol: "safari"))
-        menu.addItem(.separator())
-        let refresh = item("Refresh Status", #selector(refreshNow), symbol: "arrow.clockwise")
-        refresh.keyEquivalent = "r"
-        menu.addItem(refresh)
-        menu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher), symbol: "waveform.path.ecg"))
-        if statusError != nil || watchError != nil || lastInboxError != nil || preferenceError != nil || (managedRoutingEnabled && routingError != nil) {
-            menu.addItem(item("Check Connection & Permissions…", #selector(showDiagnostics), symbol: "exclamationmark.triangle"))
-        } else {
-            menu.addItem(item("Installation Info…", #selector(showDiagnostics), symbol: "info.circle"))
-        }
-        if let notice = lastNotice {
-            menu.addItem(item("Last Notice · \(cleanLabel(notice.title))", #selector(showLastNotice), symbol: "bell"))
-        }
+        // Keep Command-R working from the top level; the visible row is under Settings.
+        let shortcut = item("Refresh Status", #selector(refreshNow))
+        shortcut.keyEquivalent = "r"
+        shortcut.isHidden = true
+        shortcut.allowsKeyEquivalentWhenHidden = true
+        menu.addItem(shortcut)
         menu.addItem(.separator())
         let quit = item("Quit Trayscale", #selector(quitApp))
         quit.keyEquivalent = "q"
         quit.toolTip = "The independent routing helper keeps running after the menu app quits."
         menu.addItem(quit)
+    }
+
+    private var hasConnectionProblem: Bool {
+        statusError != nil || watchError != nil || lastInboxError != nil || preferenceError != nil
+            || (managedRoutingEnabled && routingError != nil)
+    }
+
+    func appendFilesMenu(to menu: NSMenu) {
+        let files = NSMenu()
+        files.autoenablesItems = false
+        if daemonReachable && running {
+            files.addItem(item(ownPeers.isEmpty ? "No eligible devices on your account" : "Send with Taildrop"))
+            for peer in ownPeers {
+                let reason = peer.sendUnavailableReason
+                let entry = item(peerMenuTitle(peer), #selector(selectFiles(_:)), enabled: reason == nil)
+                entry.representedObject = peer.transferTarget
+                entry.toolTip = reason ?? peer.primaryAddress
+                files.addItem(entry)
+            }
+            files.addItem(.separator())
+        }
+        let auto = item("Auto-Receive Taildrop Files", #selector(toggleAutoReceive), symbol: "arrow.down.circle")
+        auto.state = autoReceiveEnabled ? .on : .off
+        files.addItem(auto)
+        files.addItem(item(receiveToken == nil ? "Check Inbox Now" : "Receiving · Check Again When Done",
+                           #selector(receiveNow), enabled: daemonReachable && running, symbol: "tray"))
+        files.addItem(item("Open Download Folder", #selector(openDownloadDirectory), symbol: "folder"))
+        files.items.last?.toolTip = downloadDirectory.path
+        files.addItem(item("Choose Download Folder…", #selector(chooseDownloadDirectory), enabled: receiveToken == nil,
+                           symbol: "folder.badge.gearshape"))
+        if daemonReachable && running {
+            files.addItem(.separator())
+            appendDriveMenu(to: files)
+        }
+        appendRoot("Files", submenu: files, to: menu, symbol: "folder",
+                   toolTip: "Send and receive files with Taildrop, and share folders with Taildrive.")
+    }
+
+    func appendDriveMenu(to menu: NSMenu) {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let busy = controlToken != nil || routingCommandInFlight
+        let shares = driveShares ?? []
+        if driveShares == nil { sub.addItem(item("Unable to load shared folders")) }
+        else if shares.isEmpty { sub.addItem(item("No shared folders")) }
+        for share in shares {
+            let shareMenu = NSMenu()
+            shareMenu.autoenablesItems = false
+            let rename = item("Rename…", #selector(renameDriveShare(_:)), enabled: !busy)
+            rename.representedObject = share.name
+            shareMenu.addItem(rename)
+            let stop = item("Stop Sharing", #selector(removeDriveShare(_:)), enabled: !busy)
+            stop.representedObject = share.name
+            stop.toolTip = "Stops sharing the folder. The files stay on this Mac."
+            shareMenu.addItem(stop)
+            appendRoot(cleanLabel(share.name), submenu: shareMenu, to: sub, toolTip: share.path)
+        }
+        sub.addItem(.separator())
+        let add = item("Share a Folder…", #selector(addDriveShare), enabled: !busy, symbol: "plus.circle")
+        add.toolTip = "Your tailnet policy decides who can open it. The policy must allow this Mac to share folders."
+        sub.addItem(add)
+        sub.addItem(copyMenuItem(label: "Taildrive Address", value: "http://100.100.100.100:8080"))
+        appendRoot(shares.isEmpty ? "Shared Folders" : "Shared Folders (\(shares.count))", submenu: sub, to: menu,
+                   symbol: "externaldrive.connected.to.line.below", toolTip: "Folders shared with your tailnet through Taildrive.")
     }
 
     func copyMenuItem(label: String, value: String) -> NSMenuItem {
@@ -1898,9 +2168,13 @@ private extension AppDelegate {
                    toolTip: selfNode.primaryAddress.map { "Click to copy \($0)" })
     }
 
-    func appendNetworkDevicesMenu(to menu: NSMenu) {
+    func appendDevicesMenu(to menu: NSMenu) {
         let devicesMenu = NSMenu()
         devicesMenu.autoenablesItems = false
+        if let selfNode = status?.selfNode {
+            appendThisDeviceMenu(selfNode, to: devicesMenu)
+            devicesMenu.addItem(.separator())
+        }
         let allPeers = peers
         let onlineCount = allPeers.filter { $0.online == true }.count
         if allPeers.isEmpty {
@@ -1917,7 +2191,7 @@ private extension AppDelegate {
                 for peer in otherPeers { appendDeviceSubmenu(peer, isOwn: false, to: devicesMenu) }
             }
         }
-        appendRoot("Network Devices · \(onlineCount)/\(allPeers.count) online", submenu: devicesMenu, to: menu, symbol: "network")
+        appendRoot("Devices · \(onlineCount)/\(allPeers.count) online", submenu: devicesMenu, to: menu, symbol: "network")
     }
 
     func appendDeviceSubmenu(_ peer: PeerInfo, isOwn: Bool, to menu: NSMenu) {
@@ -2084,13 +2358,79 @@ private extension AppDelegate {
         appendRoot(rootTitle, submenu: serveMenu, to: menu, symbol: "globe")
     }
 
-    func appendSettingsAndAccountsMenu(to menu: NSMenu) {
+    func appendAccountMenu(to menu: NSMenu) {
+        let accountMenu = NSMenu()
+        accountMenu.autoenablesItems = false
+        let busy = controlToken != nil || routingCommandInFlight
+        if daemonReachable {
+            for profile in profiles {
+                let isCurrent = profile.id == currentProfileID
+                let entry = item(cleanLabel(profile.displayLabel), #selector(switchProfile(_:)),
+                                 enabled: !busy && !isCurrent && TailscaleNetworkHelpers.isValidProfileID(profile.id))
+                entry.state = isCurrent ? .on : .off
+                entry.representedObject = profile.id
+                entry.toolTip = "Profile ID: \(profile.id)"
+                accountMenu.addItem(entry)
+            }
+            if !profiles.isEmpty { accountMenu.addItem(.separator()) }
+            accountMenu.addItem(item("Add Another Account…", #selector(addNewAccount), enabled: !busy, symbol: "person.badge.plus"))
+            accountMenu.items.last?.toolTip = "Sign in to an additional Tailscale account profile."
+            let nickname = preferences?.profileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let nicknameTitle = nickname.isEmpty
+                ? "Account Nickname…"
+                : "Account Nickname · \(cleanLabel(nickname))…"
+            let nicknameItem = item(nicknameTitle, #selector(promptNickname), enabled: !busy && preferences != nil)
+            nicknameItem.toolTip = "Set a friendly nickname for the current Tailscale account profile."
+            accountMenu.addItem(nicknameItem)
+            let reauthItem = item("Force Re-authenticate…", #selector(forceReauth), enabled: !busy, symbol: "key")
+            reauthItem.toolTip = "Run tailscale up --force-reauth to refresh your node authentication in the browser."
+            accountMenu.addItem(reauthItem)
+
+            let others = profiles.filter { $0.id != currentProfileID && TailscaleNetworkHelpers.isValidProfileID($0.id) }
+            if currentProfileID != nil, !others.isEmpty {
+                let removeMenu = NSMenu()
+                removeMenu.autoenablesItems = false
+                for profile in others {
+                    let entry = item(cleanLabel(profile.displayLabel) + "…", #selector(removeProfile(_:)), enabled: !busy)
+                    entry.representedObject = profile.id
+                    removeMenu.addItem(entry)
+                }
+                appendRoot("Remove Account From This Mac", submenu: removeMenu, to: accountMenu, symbol: "person.badge.minus")
+            }
+            let logoutItem = item("Log Out…", #selector(logoutTailscale), enabled: !busy, symbol: "rectangle.portrait.and.arrow.right")
+            logoutItem.toolTip = "Disconnect and log out of the current Tailscale account on this device."
+            accountMenu.addItem(logoutItem)
+            accountMenu.addItem(.separator())
+        }
+        accountMenu.addItem(item("Open Admin Console…", #selector(openAdminConsole), symbol: "safari"))
+        let current = profiles.first(where: { $0.id == currentProfileID })?.displayLabel
+        appendRoot(current.map { "Account · \(cleanLabel($0))" } ?? "Account", submenu: accountMenu, to: menu, symbol: "person.crop.circle")
+    }
+
+    func appendSettingsMenu(to menu: NSMenu) {
         let settingsMenu = NSMenu()
         settingsMenu.autoenablesItems = false
+        if daemonReachable {
+            appendDaemonSettings(to: settingsMenu)
+            settingsMenu.addItem(.separator())
+        }
+        let refresh = item("Refresh Status", #selector(refreshNow), symbol: "arrow.clockwise")
+        refresh.keyEquivalent = "r"
+        settingsMenu.addItem(refresh)
+        settingsMenu.addItem(item("Reconnect Event Stream", #selector(reconnectWatcher), symbol: "waveform.path.ecg"))
+        settingsMenu.addItem(item("Installation Info…", #selector(showDiagnostics), symbol: "info.circle"))
+        if let notice = lastNotice {
+            settingsMenu.addItem(item("Last Notice · \(cleanLabel(notice.title))", #selector(showLastNotice), symbol: "bell"))
+        }
+        appendRoot("Settings", submenu: settingsMenu, to: menu, symbol: "gearshape")
+    }
+
+    // Everyday switches stay at the first level. Options that are usually set
+    // once are grouped below them.
+    private func appendDaemonSettings(to settingsMenu: NSMenu) {
         let busy = controlToken != nil || routingCommandInFlight
         let prefsAvailable = preferences != nil
 
-        // Networking & Routing
         let routesItem = item("Accept Subnet Routes", #selector(toggleAcceptRoutes),
                               enabled: !busy && preferences?.routeAll != nil)
         routesItem.state = preferences?.routeAll == true ? .on : .off
@@ -2103,27 +2443,6 @@ private extension AppDelegate {
         dnsItem.toolTip = preferenceError ?? "Use MagicDNS and tailnet DNS settings."
         settingsMenu.addItem(dnsItem)
 
-        let advertisedSubnets = preferences?.advertisedSubnetRoutes ?? []
-        let subnetTitle = advertisedSubnets.isEmpty
-            ? "Advertise Subnet Routes…"
-            : "Advertise Subnet Routes (\(advertisedSubnets.count))…"
-        let advertiseSubnetsItem = item(subnetTitle, #selector(promptAdvertiseSubnetRoutes),
-                                        enabled: !busy && prefsAvailable)
-        advertiseSubnetsItem.state = advertisedSubnets.isEmpty ? .off : .on
-        advertiseSubnetsItem.toolTip = advertisedSubnets.isEmpty
-            ? "Expose local CIDR subnet routes to your tailnet (e.g. 192.168.1.0/24)."
-            : "Advertising: \(advertisedSubnets.joined(separator: ", "))"
-        settingsMenu.addItem(advertiseSubnetsItem)
-
-        let appConnectorItem = item("Advertise as App Connector", #selector(toggleAppConnector),
-                                    enabled: !busy && prefsAvailable)
-        appConnectorItem.state = preferences?.advertisesAppConnector == true ? .on : .off
-        appConnectorItem.toolTip = preferenceError ?? "Offer this Mac as an App Connector for domain-specific tailnet traffic."
-        settingsMenu.addItem(appConnectorItem)
-
-        settingsMenu.addItem(.separator())
-
-        // Access & Security
         let shieldsItem = item("Shields Up (Block Incoming)", #selector(toggleShieldsUp),
                                enabled: !busy && preferences?.shieldsUp != nil)
         shieldsItem.state = preferences?.shieldsUp == true ? .on : .off
@@ -2135,32 +2454,46 @@ private extension AppDelegate {
         sshItem.state = preferences?.runSSH == true ? .on : .off
         sshItem.toolTip = preferenceError ?? "Run a Tailscale SSH server on this Mac according to tailnet ACLs."
         settingsMenu.addItem(sshItem)
-
-        let webClientItem = item("Web Client (Port 5252)", #selector(toggleRunWebClient),
-                                 enabled: !busy && preferences?.runWebClient != nil)
-        webClientItem.state = preferences?.runWebClient == true ? .on : .off
-        webClientItem.toolTip = preferenceError ?? "Expose the Tailscale web management interface on this device over Tailscale port 5252."
-        settingsMenu.addItem(webClientItem)
-
-        if preferences?.runWebClient == true, let ip = status?.selfNode?.primaryAddress {
-            let host = ip.contains(":") ? "[\(ip)]" : ip
-            if let webURL = URL(string: "http://\(host):5252") {
-                let openWeb = item("Open Web Client…", #selector(openExternalURL(_:)), symbol: "safari")
-                openWeb.representedObject = webURL
-                openWeb.toolTip = webURL.absoluteString
-                settingsMenu.addItem(openWeb)
-            }
-        }
-
-        let postureItem = item("Report Device Posture", #selector(toggleReportPosture),
-                               enabled: !busy && preferences?.postureChecking != nil)
-        postureItem.state = preferences?.postureChecking == true ? .on : .off
-        postureItem.toolTip = preferenceError ?? "Allow the tailnet management plane to gather device posture information."
-        settingsMenu.addItem(postureItem)
-
         settingsMenu.addItem(.separator())
 
-        // Identity, Relay & Updates
+        let sharingMenu = NSMenu()
+        sharingMenu.autoenablesItems = false
+        let advertisedSubnets = preferences?.advertisedSubnetRoutes ?? []
+        let subnetTitle = advertisedSubnets.isEmpty
+            ? "Advertise Subnet Routes…"
+            : "Advertise Subnet Routes (\(advertisedSubnets.count))…"
+        let advertiseSubnetsItem = item(subnetTitle, #selector(promptAdvertiseSubnetRoutes),
+                                        enabled: !busy && prefsAvailable)
+        advertiseSubnetsItem.state = advertisedSubnets.isEmpty ? .off : .on
+        advertiseSubnetsItem.toolTip = advertisedSubnets.isEmpty
+            ? "Expose local CIDR subnet routes to your tailnet (e.g. 192.168.1.0/24)."
+            : "Advertising: \(advertisedSubnets.joined(separator: ", "))"
+        sharingMenu.addItem(advertiseSubnetsItem)
+
+        let appConnectorItem = item("Advertise as App Connector", #selector(toggleAppConnector),
+                                    enabled: !busy && prefsAvailable)
+        appConnectorItem.state = preferences?.advertisesAppConnector == true ? .on : .off
+        appConnectorItem.toolTip = preferenceError ?? "Offer this Mac as an App Connector for domain-specific tailnet traffic."
+        sharingMenu.addItem(appConnectorItem)
+
+        let relayPort = preferences?.relayServerPort
+        let relayTitle = relayPort.map { "Relay Server Port · \($0)…" } ?? "Relay Server Port…"
+        let relayItem = item(relayTitle, #selector(promptRelayServerPort), enabled: !busy && prefsAvailable)
+        relayItem.state = relayPort != nil ? .on : .off
+        relayItem.toolTip = relayPort.map { "Peer Relay UDP port: \($0). Clear to disable." }
+            ?? "Bind a UDP port for Peer Relay connections (0 picks a random port; leave blank to disable)."
+        sharingMenu.addItem(relayItem)
+
+        let endpoints = preferences?.relayServerStaticEndpoints ?? []
+        let endpointsItem = item(endpoints.isEmpty ? "Relay Static Endpoints…" : "Relay Static Endpoints (\(endpoints.count))…",
+                                 #selector(promptRelayStaticEndpoints), enabled: !busy && prefsAvailable)
+        endpointsItem.state = endpoints.isEmpty ? .off : .on
+        endpointsItem.toolTip = endpoints.isEmpty ? "Fixed addresses where other devices can reach this Mac's Peer Relay." : endpoints.joined(separator: ", ")
+        sharingMenu.addItem(endpointsItem)
+        appendRoot("Routes & Relay", submenu: sharingMenu, to: settingsMenu, symbol: "point.3.connected.trianglepath.dotted")
+
+        let deviceMenu = NSMenu()
+        deviceMenu.autoenablesItems = false
         let hostnameOverride = preferences?.hostname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hostnameTitle = hostnameOverride.isEmpty
             ? "Device Hostname…"
@@ -2169,70 +2502,49 @@ private extension AppDelegate {
         hostnameItem.toolTip = hostnameOverride.isEmpty
             ? "Using macOS system hostname. Set a custom MagicDNS hostname or leave blank for OS default."
             : "Custom hostname override: \(hostnameOverride)"
-        settingsMenu.addItem(hostnameItem)
+        deviceMenu.addItem(hostnameItem)
 
-        let nickname = preferences?.profileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let nicknameTitle = nickname.isEmpty
-            ? "Account Nickname…"
-            : "Account Nickname · \(cleanLabel(nickname))…"
-        let nicknameItem = item(nicknameTitle, #selector(promptNickname), enabled: !busy && prefsAvailable)
-        nicknameItem.toolTip = "Set a friendly nickname for the current Tailscale account profile."
-        settingsMenu.addItem(nicknameItem)
+        let operatorUser = preferences?.operatorUser ?? ""
+        let operatorItem = item(operatorUser.isEmpty ? "Operator User…" : "Operator User · \(cleanLabel(operatorUser))…",
+                                #selector(promptOperator), enabled: !busy && prefsAvailable)
+        operatorItem.toolTip = "The macOS user who can control Tailscale without administrator access."
+        deviceMenu.addItem(operatorItem)
 
-        let relayPort = preferences?.relayServerPort
-        let relayTitle = relayPort.map { "Relay Server Port · \($0)…" } ?? "Relay Server Port…"
-        let relayItem = item(relayTitle, #selector(promptRelayServerPort), enabled: !busy && prefsAvailable)
-        relayItem.state = relayPort != nil ? .on : .off
-        relayItem.toolTip = relayPort.map { "Peer Relay UDP port: \($0). Clear to disable." }
-            ?? "Bind a UDP port for Peer Relay connections (0 picks a random port; leave blank to disable)."
-        settingsMenu.addItem(relayItem)
+        let postureItem = item("Report Device Posture", #selector(toggleReportPosture),
+                               enabled: !busy && preferences?.postureChecking != nil)
+        postureItem.state = preferences?.postureChecking == true ? .on : .off
+        postureItem.toolTip = preferenceError ?? "Allow the tailnet management plane to gather device posture information."
+        deviceMenu.addItem(postureItem)
+
+        let webClientItem = item("Web Client (Port 5252)", #selector(toggleRunWebClient),
+                                 enabled: !busy && preferences?.runWebClient != nil)
+        webClientItem.state = preferences?.runWebClient == true ? .on : .off
+        webClientItem.toolTip = preferenceError ?? "Expose the Tailscale web management interface on this device over Tailscale port 5252."
+        deviceMenu.addItem(webClientItem)
+
+        if preferences?.runWebClient == true, let ip = status?.selfNode?.primaryAddress {
+            let host = ip.contains(":") ? "[\(ip)]" : ip
+            if let webURL = URL(string: "http://\(host):5252") {
+                let openWeb = item("Open Web Client…", #selector(openExternalURL(_:)), symbol: "safari")
+                openWeb.representedObject = webURL
+                openWeb.toolTip = webURL.absoluteString
+                deviceMenu.addItem(openWeb)
+            }
+        }
+        deviceMenu.addItem(.separator())
 
         let updateCheckItem = item("Check for Tailscale Updates", #selector(toggleUpdateCheck),
                                    enabled: !busy && preferences?.autoUpdateCheck != nil)
         updateCheckItem.state = preferences?.autoUpdateCheck == true ? .on : .off
         updateCheckItem.toolTip = preferenceError ?? "Notify when a newer Tailscale version is available."
-        settingsMenu.addItem(updateCheckItem)
+        deviceMenu.addItem(updateCheckItem)
 
         let autoUpdateItem = item("Auto-Update Tailscale", #selector(toggleAutoUpdate),
                                   enabled: !busy && prefsAvailable)
         autoUpdateItem.state = preferences?.autoUpdateApply == true ? .on : .off
         autoUpdateItem.toolTip = preferenceError ?? "Automatically apply Tailscale client updates when supported."
-        settingsMenu.addItem(autoUpdateItem)
-
-        settingsMenu.addItem(.separator())
-
-        // Session & Authentication
-        let reauthItem = item("Force Re-authenticate…", #selector(forceReauth), enabled: !busy, symbol: "key")
-        reauthItem.toolTip = "Run tailscale up --force-reauth to refresh your node authentication in the browser."
-        settingsMenu.addItem(reauthItem)
-
-        let addAccountItem = item("Add Another Account…", #selector(addNewAccount), enabled: !busy, symbol: "person.badge.plus")
-        addAccountItem.toolTip = "Sign in to an additional Tailscale account profile."
-        settingsMenu.addItem(addAccountItem)
-
-        let logoutItem = item("Log Out…", #selector(logoutTailscale), enabled: !busy, symbol: "rectangle.portrait.and.arrow.right")
-        logoutItem.toolTip = "Disconnect and log out of the current Tailscale account on this device."
-        settingsMenu.addItem(logoutItem)
-
-        appendRoot("Tailscale Settings", submenu: settingsMenu, to: menu, symbol: "gearshape")
-
-        if !profiles.isEmpty {
-            let acctMenu = NSMenu()
-            acctMenu.autoenablesItems = false
-            for profile in profiles {
-                let isCurrent = profile.id == currentProfileID
-                let entry = item(cleanLabel(profile.displayLabel), #selector(switchProfile(_:)),
-                                 enabled: !busy && !isCurrent && TailscaleNetworkHelpers.isValidProfileID(profile.id))
-                entry.state = isCurrent ? .on : .off
-                entry.representedObject = profile.id
-                entry.toolTip = "Profile ID: \(profile.id)"
-                acctMenu.addItem(entry)
-            }
-            acctMenu.addItem(.separator())
-            acctMenu.addItem(item("Add Another Account…", #selector(addNewAccount), enabled: !busy, symbol: "person.badge.plus"))
-            let currentLabel = profiles.first(where: { $0.id == currentProfileID })?.displayLabel ?? "Accounts"
-            appendRoot("Account · \(cleanLabel(currentLabel))", submenu: acctMenu, to: menu, symbol: "person.crop.circle")
-        }
+        deviceMenu.addItem(autoUpdateItem)
+        appendRoot("Device & Updates", submenu: deviceMenu, to: settingsMenu, symbol: "desktopcomputer")
     }
 
     func cleanLabel(_ value: String) -> String {
@@ -2256,7 +2568,7 @@ private extension AppDelegate {
     }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
     @objc func quitApp() {
-        guard preventSleepEnabled, !sleepToggleInFlight, !sleeping else {
+        guard lidSleepDisabled, !sleepToggleInFlight, !sleeping else {
             NSApp.terminate(nil)
             return
         }
@@ -2264,14 +2576,14 @@ private extension AppDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Prevent Sleep is still on"
-        alert.informativeText = "This Mac will not sleep, even with the lid closed, until the setting is turned off. Quitting Trayscale does not turn it off."
+        alert.informativeText = "This Mac will not sleep, even with the lid closed, until the setting is turned off. Quitting Trayscale does not turn it off\(sleepTimerEnd == nil ? "" : ", and its timer cannot run while Trayscale is closed")."
         alert.addButton(withTitle: "Turn Off and Quit")
         alert.addButton(withTitle: "Leave On and Quit")
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             // Stay open if the change fails or is declined, so it can be retried.
-            setSleepPrevention(false) { if $0 { NSApp.terminate(nil) } }
+            stopSleepPrevention { if $0 { NSApp.terminate(nil) } }
         case .alertSecondButtonReturn: NSApp.terminate(nil)
         default: break
         }
@@ -2284,7 +2596,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.8.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -2295,7 +2607,7 @@ private extension AppDelegate {
         if let error = watchError { lines.append("Event Stream Error: \(error)") }
         if let error = preferenceError { lines.append("Preferences Error: \(error)") }
         if let error = lastInboxError { lines.append("Receive Error: \(error)") }
-        lines.append("Prevent Sleep (Closed-Lid): \(preventSleepEnabled ? "Enabled" : "Disabled")")
+        lines.append("Prevent Sleep: \(preventSleepEnabled ? "Enabled" : "Disabled") · Lid Closed: \(lidSleepDisabled ? "Enabled" : "Disabled")")
         lines.append("Managed Routing: \(routingSummary)")
         if let error = routingError { lines.append("Routing Helper Error: \(error)") }
         lines.append("Receiving files and changing settings require tailscaled operator permissions for your user.")
@@ -2750,6 +3062,95 @@ private extension AppDelegate {
                                                      : "Updated Peer Relay UDP port to \(validated).")
     }
 
+    @objc func promptRelayStaticEndpoints() {
+        guard let input = promptTextInput(
+            title: "Relay Static Endpoints",
+            message: "Enter comma-separated IP:port addresses where other devices can reach this Mac's Peer Relay. Put IPv6 addresses in brackets. Leave blank to clear.",
+            placeholder: "192.0.2.1:40000, [2001:db8::1]:40000",
+            initialValue: (preferences?.relayServerStaticEndpoints ?? []).joined(separator: ", ")
+        ) else { return }
+        guard let endpoints = ServeCommandBuilder.validateEndpoints(input) else {
+            notify("Invalid Relay Endpoints", "Enter addresses such as 192.0.2.1:40000 or [2001:db8::1]:40000.")
+            return
+        }
+        runControl(["set", "--relay-server-static-endpoints=\(endpoints.joined(separator: ","))"],
+                   successTitle: "Relay Endpoints Updated",
+                   successMessage: endpoints.isEmpty ? "Cleared the static relay endpoints." : "Advertising \(endpoints.joined(separator: ", ")).")
+    }
+
+    @objc func promptOperator() {
+        guard let input = promptTextInput(
+            title: "Operator User",
+            message: "Enter the macOS user name that can control Tailscale without administrator access. Leave blank to remove it. If you are not an administrator, removing yourself stops Trayscale from changing settings.",
+            placeholder: NSUserName(),
+            initialValue: preferences?.operatorUser ?? ""
+        ) else { return }
+        guard let user = ServeCommandBuilder.validateUserName(input) else {
+            notify("Invalid User Name", "Enter a macOS account name, such as \(NSUserName()).")
+            return
+        }
+        runControl(["set", "--operator=\(user)"],
+                   successTitle: "Operator User Updated",
+                   successMessage: user.isEmpty ? "Removed the operator user." : "\(user) can now control Tailscale.")
+    }
+
+    private func promptShareName(initial: String, message: String, confirm: String) -> String? {
+        guard let input = promptTextInput(title: "Shared Folder Name", message: message, placeholder: "documents",
+                                          initialValue: initial, confirmTitle: confirm) else { return nil }
+        guard let name = ServeCommandBuilder.validateShareName(input) else {
+            notify("Invalid Folder Name", "Use letters, digits, spaces, underscores or parentheses, and do not leave the name empty.")
+            return nil
+        }
+        return name
+    }
+
+    @objc func addDriveShare() {
+        guard !sleeping, !terminating else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Folder to Share With Your Tailnet"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        guard let name = promptShareName(initial: ServeCommandBuilder.validateShareName(folder.lastPathComponent) ?? "",
+                                         message: "Devices allowed by your tailnet policy will see \(folder.path) under this name.",
+                                         confirm: "Share") else { return }
+        guard driveShares?.contains(where: { $0.name == name }) != true else {
+            notify("Folder Not Shared", "Another folder is already shared as \(name). Choose a different name.")
+            return
+        }
+        runControl(["drive", "share", name, folder.path],
+                   successTitle: "Folder Shared", successMessage: "Sharing \(folder.path) as \(name).")
+    }
+
+    @objc func renameDriveShare(_ sender: NSMenuItem) {
+        guard let old = sender.representedObject as? String,
+              let name = promptShareName(initial: old, message: "Enter a new name for this shared folder.", confirm: "Rename"),
+              name != old else { return }
+        runControl(["drive", "rename", old, name],
+                   successTitle: "Shared Folder Renamed", successMessage: "\(old) is now shared as \(name).")
+    }
+
+    @objc func removeDriveShare(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        runControl(["drive", "unshare", name],
+                   successTitle: "Folder No Longer Shared", successMessage: "Stopped sharing \(name). The files are still on this Mac.")
+    }
+
+    @objc func removeProfile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, id != currentProfileID,
+              TailscaleNetworkHelpers.isValidProfileID(id) else { return }
+        let label = profiles.first(where: { $0.id == id })?.displayLabel ?? id
+        guard confirmAction(
+            title: "Remove \(label) from this Mac?",
+            message: "You will need to sign in again to use this account here. The account itself is not deleted.",
+            confirmTitle: "Remove"
+        ) else { return }
+        runControl(["switch", "remove", id],
+                   successTitle: "Account Removed", successMessage: "Removed \(label) from this Mac.")
+    }
+
     @objc func forceReauth() {
         guard confirmAction(
             title: "Force Re-authenticate?",
@@ -2849,6 +3250,18 @@ private extension AppDelegate {
                    routing: .selectExitNode(choice))
     }
 
+    @objc func selectAutomaticExit(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? AutomaticExitChoice, choice.previous == ExitSelection(preferences) else {
+            notify("Exit Node Not Changed", "The selection changed. Reopen the menu and try again.")
+            refreshStatus()
+            return
+        }
+        runControl(["set", "--exit-node=auto:any"],
+                   successTitle: "Automatic Exit Node Selected",
+                   successMessage: "Tailscale now picks the Exit Node. Check Managed Exit Routing for the observed route state.",
+                   routing: .selectAutomaticExit(choice))
+    }
+
     @objc func toggleLANAccess() {
         guard !managedRoutingEnabled, let previous = preferences?.exitNodeAllowLANAccess else { return }
         runControl(["set", "--exit-node-allow-lan-access=\(!previous)"],
@@ -2884,7 +3297,7 @@ private extension AppDelegate {
         controlToken = token
         preflightToken = preToken
         switch routing {
-        case .selectExitNode: controlStatusLabel = "Checking Exit Node…"
+        case .selectExitNode, .selectAutomaticExit: controlStatusLabel = "Checking Exit Node…"
         case .clearExitNode, .disableAfterClear: controlStatusLabel = "Clearing Exit Node…"
         case .ordinary: controlStatusLabel = "Updating settings…"
         }
@@ -2906,7 +3319,15 @@ private extension AppDelegate {
                     case .needsRecovery: return .needsRecovery
                     case .clear: break
                     }
-                } else if case .selectExitNode(let choice) = routing {
+                }
+                var selectedChoice: ExitChoice?
+                if case .selectExitNode(let choice) = routing { selectedChoice = choice }
+                else if case .selectAutomaticExit(let automatic) = routing {
+                    selectedChoice = try automatic.resolve(suggestion: currentClient.suggestExitNode(cancellation: preToken),
+                                                           status: currentClient.status(cancellation: preToken),
+                                                           preferences: currentClient.preferences(cancellation: preToken))
+                }
+                if let choice = selectedChoice {
                     try choice.prepare(
                         readStatus: { try currentClient.status(cancellation: preToken) },
                         readPreferences: { try currentClient.preferences(cancellation: preToken) },
@@ -2969,7 +3390,7 @@ private extension AppDelegate {
                     self.explainExitRecovery()
                 case .success(.completed(let result, let helperResponse, let helperError, let endpointConfirmed)):
                     if (args.first == "switch" || args.first == "logout" || args.first == "login") && result.succeeded { self.resetProfileState() }
-                    if args.first == "serve" || args.first == "funnel" { self.lastServeRefresh = nil; self.refreshServeConfig(force: true) }
+                    if ["serve", "funnel", "drive"].contains(args.first) { self.lastServeRefresh = nil; self.refreshServeConfig(force: true) }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
                     else if let error = helperError { self.routingError = error }
                     self.refreshRoutingHelper(force: true)
@@ -3430,7 +3851,8 @@ extension AppDelegate {
     func fixtureMenu(status: TailscaleStatus?, preferences: DaemonPreferences?,
                      routing: RouteHelperStatus, refreshing: Bool = false,
                      preventSleep: Bool = false, sleepToggleInFlight: Bool = false,
-                     serveConfig: ServeConfig? = nil, serveError: String? = nil) -> NSMenu {
+                     serveConfig: ServeConfig? = nil, serveError: String? = nil,
+                     driveShares: [DriveShare]? = nil, sleepTimerEnd: Date? = nil) -> NSMenu {
         self.status = status
         self.preferences = preferences
         self.routingStatus = routing
@@ -3438,6 +3860,8 @@ extension AppDelegate {
         self.sleepToggleInFlight = sleepToggleInFlight
         self.serveConfig = serveConfig
         self.serveError = serveError
+        self.driveShares = driveShares
+        self.sleepTimerEnd = sleepTimerEnd
         daemonReachable = status != nil
         running = status?.backendState == "Running"
         if refreshing { _ = statusRefresh.begin() }

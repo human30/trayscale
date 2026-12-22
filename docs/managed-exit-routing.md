@@ -48,7 +48,7 @@ sudo /bin/bash "$HOME/Applications/Trayscale.app/Contents/Resources/install_rout
 
 Run this command from your regular user's shell so `id -u` identifies that user. Adjust the app path if you installed elsewhere. **Routing Helper Setup…** can copy a command with the app's configured socket and your UID; the app does not execute sudo itself. Ad-hoc signature verification checks the bundle's integrity, not a publisher identity.
 
-1. Open **Managed Exit Routing → Enable Managed Exit Routing**.
+1. Open **Exit Node → Managed Exit Routing → Enable Managed Exit Routing**.
 2. Wait for the helper to report that it is ready, then choose the desired peer in **Exit Node**.
 3. Check **Managed Exit Routing** and **Routing Details…** for the separately observed IPv4 and IPv6 route state. A saved peer selection alone does not establish that traffic is using it.
 

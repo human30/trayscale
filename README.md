@@ -1,4 +1,4 @@
-# Trayscale 2.8.0
+# Trayscale 3.0.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,15 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 3.0.0
+
+- **Shorter menu** — The connected menu now has 10 rows instead of 19. **Devices** includes this Mac, **Files** brings sending, receiving and shared folders together, **Account** holds sign-in and account actions, and less common options are grouped in **Settings**. Every action from 2.8.0 is still available. Click the connection row to copy this Mac's Tailscale IP.
+- **Prevent Sleep options** — Click **Prevent Sleep** to turn it on or off, or point at it to choose whether the Mac stays awake with the lid closed, keep the screen on so it does not lock while idle, or set a timer.
+- **Automatic Exit Node** — Let Tailscale pick the best available Exit Node after the same checks as a manual selection.
+- **Added settings** — Share folders with Taildrive, set the operator user and relay static endpoints, and remove saved accounts from this Mac.
+
+The routing helper is unchanged and does not need an update.
 
 ## What's new in 2.8.0
 
@@ -150,13 +159,17 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 ### Menu Bar Icon, Devices & Quick Actions
 - Native 3×3 dot-matrix menu bar template icon (automatically adapts to macOS Light/Dark mode and shows Connected, Disconnected, Exit Node, Warning, and Taildrop Drop states) plus a bundled `AppIcon.icns` application icon.
-- **This Device** submenu: view and copy Tailscale IPv4, Tailscale IPv6, MagicDNS, STUN-observed Public IP, home DERP region, and run an on-demand **Verify Egress IP…** check.
-- **Network Devices** list grouped into My Devices and Other Devices (online first) with OS, Direct vs DERP status, traffic counters, one-click copy (IPv4, IPv6, MagicDNS, Public IP), live LocalAPI **Ping** (latency + Direct/DERP path), **Open SSH in Terminal…**, and direct Taildrop send.
+- **Prevent Sleep**: click the row or right-click the menu bar icon to turn it on or off. Its submenu has these options:
+  - **Stay Awake With Lid Closed** (on by default) changes the system setting `pmset disablesleep`. macOS may ask for an administrator, and the setting stays on after Trayscale quits. Without it, Trayscale only prevents idle sleep while the app is running.
+  - **Keep Screen On (No Auto-Lock)** stops the display from turning off or locking while idle. Closing the lid or locking the Mac yourself still locks it.
+  - **Turn Off Automatically** starts a timer from 30 minutes to 8 hours, or a custom time up to 7 days. Trayscale must be running when the timer ends. If your account needs a password to run `pmset`, the Mac stays awake with the lid closed until you approve the change.
+- **Devices**: this Mac is listed first, with its Tailscale IPv4, IPv6, MagicDNS, STUN-observed public IP, home DERP region and an on-demand **Verify Egress IP…** check. Other devices are grouped into My Devices and Other Devices (online first) with OS, Direct vs DERP status, traffic counters, one-click copy, live LocalAPI **Ping**, **Open SSH in Terminal…**, and direct Taildrop send.
 - **Serve & Funnel**: inspect live Tailscale Serve and Funnel endpoints directly via LocalAPI (`/localapi/v0/serve-config`), open HTTP/HTTPS endpoints in your browser, copy URLs/targets, turn off individual endpoints, reset all background configs, or create new background **Serve** (HTTPS, HTTP, TCP, TLS-Terminated TCP) and **Funnel** (ports 443, 8443, 10000) endpoints with a native macOS dialog (including file/folder browsing and PROXY protocol support).
-- **Tailscale Settings & Accounts**: configure Tailscale without the terminal — toggle `--accept-routes`, `--accept-dns`, **Shields Up**, **Tailscale SSH Server**, **Web Client (Port 5252)** with quick launch, **Advertise as App Connector**, **Report Device Posture**, **Update Check**, and **Auto-Update**; edit **Advertised Subnet Routes**, **Device Hostname**, **Account Nickname**, and **Peer Relay Server Port**; plus **Force Re-authenticate**, **Add Another Account**, **Log Out**, switch Tailnet profiles (`tailscale switch`), inspect `tailscaled` Health warnings, and jump to the Tailscale Admin Console.
+- **Settings**: turn `--accept-routes`, `--accept-dns`, **Shields Up** and **Tailscale SSH Server** on or off. **Routes & Relay** holds advertised subnet routes, App Connector, the Peer Relay port and its static endpoints. **Device & Updates** holds the hostname, operator user, device posture, web client and update options. Refresh, event stream reconnect, installation info and the last notice are also here.
+- **Account**: switch, add, rename, re-authenticate, log out of or remove accounts, and open the Tailscale Admin Console. Health warnings appear at the top level when `tailscaled` reports them.
 
 ### Sending Files (Taildrop)
-- Drag and drop files from Finder onto the menu bar icon, or choose **Send Files via Taildrop** from the menu.
+- Drag and drop files from Finder onto the menu bar icon, or choose a device under **Files**.
 - Lists devices owned by your account (online peers first) and respects `TaildropTarget` availability reasons.
 - Excludes folders (suggests zipping), symlinks, and unreadable/non-regular files while sending valid files in mixed drops.
 - Supports IPv6 targets (`[IPv6]:`) and passes paths as individual arguments after `--` (never via shell interpolation).
@@ -164,21 +177,24 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 ### Receiving Files (Taildrop)
 - Auto-receive is enabled by default and can be toggled in the menu (persisted in `UserDefaults`).
-- Default destination is `~/Downloads` (configurable via **Choose Download Folder…**).
+- Default destination is `~/Downloads` (configurable via **Files → Choose Download Folder…**).
 - Uses a single cancellable LocalAPI long poll (`/localapi/v0/files/?waitsec=25`) instead of noisy CLI polling, and pauses during sleep.
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
+
+### Shared Folders (Taildrive)
+- **Files → Shared Folders** lists, adds, renames and removes folders shared with your tailnet. Your tailnet policy must allow this Mac to share folders, and it decides who can open them. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
 
 ### Connection & Exit Nodes
 
 - Use **Connect Tailscale** or **Disconnect Tailscale** to run `tailscale up` or `tailscale down`.
 - **Advertise as Exit Node** lets other devices route traffic through this Mac. Open-source macOS `tailscaled` supports advertising. Enable the toggle, then approve the Mac as an Exit Node in the Tailscale admin console unless your tailnet policy approves it automatically. The menu shows **Pending Approval** while the daemon advertises a default route and reports that the Mac is not yet an Exit Node option. [Tailscale Exit Node guide](https://tailscale.com/docs/features/exit-nodes)
-- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. First install and enable **Managed Exit Routing**, then select a peer. Choose **None** to clear the selection once the helper reports active IPv4 routes. Direct CLI changes bypass this check and may interrupt internet access. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
+- **Client Exit Node switching is experimental.** Using another device as an Exit Node is not officially supported on open-source macOS `tailscaled`. First install and enable **Managed Exit Routing**, then select a peer. **Automatic (Best Available)** checks the device Tailscale recommends, then lets the daemon pick and later switch the Exit Node. Choose **None** to clear the selection once the helper reports active IPv4 routes. Direct CLI changes bypass this check and may interrupt internet access. [Client support request #1650](https://github.com/tailscale/tailscale/issues/1650) · [Default route issue #21395](https://github.com/tailscale/tailscale/issues/21395)
 - **Managed Exit Routing** reports observed IPv4 and IPv6 routes separately. It preserves existing LAN and other more-specific routes; native LAN blocking is not provided. Brief interruptions and fallback to the physical connection are possible, and there is no kill switch or DNS-path verification. **Allow Local LAN Access** remains a daemon preference outside managed mode. [Routing behavior and limits](docs/managed-exit-routing.md#behavior-and-limits)
 - Streams daemon updates via `/localapi/v0/watch-ipn-bus?mask=22` and refreshes state in the background so opening the menu never blocks.
 
 ## Troubleshooting
 
-Open **Installation Info…** (or **Check Connection & Permissions…** when an error is active) from the menu to inspect the active CLI path, socket path, download folder, backend state, and recent errors.
+Open **Settings → Installation Info…**, or **Check Connection & Permissions…** at the top level when an error is active, to inspect the active CLI path, socket path, download folder, backend state, and recent errors.
 
 | Symptom | What to check |
 |---|---|
@@ -187,7 +203,7 @@ Open **Installation Info…** (or **Check Connection & Permissions…** when an 
 | Settings changes rejected | Check operator permissions and daemon policy (do not run this app with `sudo`) |
 | Saving to Downloads fails | Check macOS folder permissions, directory existence, write access, and disk space |
 | Peer unavailable | Check Taildrop enablement, device ownership, and PeerAPI support |
-| Routing helper unavailable | Open **Managed Exit Routing → Routing Helper Setup…** and complete the separate administrator installation |
+| Routing helper unavailable | Open **Exit Node → Managed Exit Routing → Routing Helper Setup…** and complete the separate administrator installation |
 | Exit Node selected but routes not active | Read **Routing Details…**; selection is a daemon preference, while the helper separately verifies current routes |
 | Routing helper rejects the daemon socket | The helper needs a root-owned socket with trusted parent directories, such as the normal `/var/run/tailscaled.socket`; a user-writable Homebrew directory is not a trust root |
 
