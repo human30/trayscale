@@ -431,6 +431,16 @@ struct MenuTests {
                "clicking another device's folder copies its address")
         expect(shares?.item(withTitle: "No shared folders: idle") != nil && shares?.item(withTitle: "No response: slow") != nil,
                "devices without folders and devices that did not answer are listed separately")
+        expect(remoteRow?.submenu?.item(withTitle: "Open in Finder")?.isEnabled == true && remoteRow?.submenu?.item(withTitle: "Mount") != nil &&
+               remoteRow?.state == .off, "an unmounted folder can be opened or mounted")
+        let mountedMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready, remoteDrives: drives, driveMounts: [
+            DriveMount(address: "http://100.100.100.100:8080/example.com/nas/my%20docs/", path: "/Volumes/my docs"),
+            DriveMount(address: "http://100.100.100.100:8080/example.com/gone/old/", path: "/Volumes/old")])
+            .items.first { $0.title.hasPrefix("Taildrive") }?.submenu
+        expect(mountedMenu?.item(withTitle: "my docs")?.state == .on && mountedMenu?.item(withTitle: "my docs")?.submenu?.item(withTitle: "Eject") != nil,
+               "a mounted folder is checked and can be ejected")
+        expect(mountedMenu?.item(withTitle: "old · gone")?.submenu?.item(withTitle: "Eject")?.isEnabled == true,
+               "a mounted folder can be ejected after its device disappears")
         let bothMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
                                        driveShares: [DriveShare(name: "docs", path: "/Users/Shared/docs")], remoteDrives: drives)
         expect(bothMenu.items.contains { $0.title == "Taildrive · 2 folders" }, "the Taildrive row counts local and remote folders")

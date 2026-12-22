@@ -1,6 +1,7 @@
 import Cocoa
 import Darwin
 import IOKit.pwr_mgt
+import NetFS
 import OSLog
 import UserNotifications
 
@@ -39,6 +40,13 @@ private struct PingTarget {
 private final class DeviceMenu: NSMenu {
     var peer: PeerInfo?
     var isOwn = false
+}
+
+private final class DriveTarget: NSObject {
+    let name: String
+    let address: String
+    let path: String?
+    init(name: String, address: String, path: String?) { self.name = name; self.address = address; self.path = path }
 }
 
 // Marks the Taildrive submenu so results can be applied while it is open.
@@ -772,6 +780,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var driveShares: [DriveShare]?
     private var remoteDrives: RemoteDriveListing?
     private var remoteDriveError: String?
+    private var driveMounts: [DriveMount] = []
+    private var driveActionsInFlight: Set<String> = []
     private var remoteDriveRefresh = StatusRefreshQueue()
     private var lastRemoteDriveRefresh: TimeInterval?
     private var sleepRefreshInFlight = false
@@ -1569,6 +1579,7 @@ private extension AppDelegate {
     @objc func openMainMenu() {
         guard openMenu == nil, !menuOpenPending else { return }
         menuOpenPending = true
+        driveMounts = DriveMount.current()
         // A healthy daemon answers within milliseconds. Wait briefly so the menu
         // opens with current state, but never let a slow daemon hold it back.
         refreshStatus { [weak self] in
@@ -1619,6 +1630,12 @@ private extension AppDelegate {
               let sub = mainMenu.items.lazy.compactMap({ $0.submenu as? DriveMenu }).first,
               sub.highlightedItem == nil else { return }
         populateDriveMenu(sub)
+    }
+
+    private func updateDriveMounts() {
+        driveMounts = DriveMount.current()
+        updateOpenDriveMenu()
+        updateOpenMainMenu()
     }
 
     private static func menuSignature(_ menu: NSMenu) -> [String] {
@@ -2163,6 +2180,28 @@ private extension AppDelegate {
                    symbol: "externaldrive.connected.to.line.below", toolTip: "Folders shared across your tailnet.")
     }
 
+    // Clicking a folder copies its address. Its submenu mounts, opens and ejects it.
+    private func appendDriveRow(name: String, device: String, address: String, mount: DriveMount?, title: String, to sub: NSMenu) {
+        let label = "\(name) on \(device)"
+        let busy = driveActionsInFlight.contains(address)
+        let target = DriveTarget(name: label, address: address, path: mount?.path)
+        let actions = NSMenu()
+        actions.autoenablesItems = false
+        let open = item(busy ? "Working…" : "Open in Finder", #selector(openDrive(_:)), enabled: !busy)
+        open.representedObject = target
+        open.toolTip = mount == nil ? "Mounts the folder, then opens it." : nil
+        actions.addItem(open)
+        let toggle = item(mount == nil ? "Mount" : "Eject", mount == nil ? #selector(mountDrive(_:)) : #selector(ejectDrive(_:)), enabled: !busy)
+        toggle.representedObject = target
+        toggle.toolTip = mount.map { "Mounted at \($0.path)" }
+        actions.addItem(toggle)
+        actions.addItem(copyMenuItem(label: "Address", value: address))
+        appendRoot(cleanLabel(title), submenu: actions, to: sub, symbol: "folder", action: #selector(copyMenuValue(_:)),
+                   representedObject: CopyPayload(label: label, value: address), toolTip: "\(address)\nClick to copy the address.")
+        sub.items.last?.state = mount == nil ? .off : .on
+        sub.items.last?.indentationLevel = 1
+    }
+
     func populateDriveMenu(_ sub: NSMenu) {
         sub.removeAllItems()
         let copyHint = "Click to copy the address. In Finder, choose Go > Connect to Server and paste it."
@@ -2172,11 +2211,8 @@ private extension AppDelegate {
         for machine in sharing {
             sub.addItem(item(cleanLabel(machine.name), symbol: "desktopcomputer"))
             for share in machine.shares {
-                let entry = item(cleanLabel(share.name), #selector(copyMenuValue(_:)), symbol: "folder")
-                entry.representedObject = CopyPayload(label: "\(share.name) on \(machine.name)", value: share.address)
-                entry.toolTip = "\(share.address)\n\(copyHint)"
-                entry.indentationLevel = 1
-                sub.addItem(entry)
+                appendDriveRow(name: share.name, device: machine.name, address: share.address,
+                               mount: driveMounts.first { $0.matches(share.address) }, title: share.name, to: sub)
             }
         }
         if let remoteDriveError {
@@ -2201,6 +2237,17 @@ private extension AppDelegate {
             let entry = item(cleanLabel("No response: \(failed.joined(separator: ", "))"))
             entry.toolTip = "Choose Settings > Refresh Status to check again."
             sub.addItem(entry)
+        }
+
+        // Keep a way to eject folders whose device is now offline or no longer shares them.
+        let listed = machines.flatMap { $0.shares.map(\.address) }
+        let others = driveMounts.filter { mount in !listed.contains { mount.matches($0) } }
+        if !others.isEmpty {
+            sub.addItem(item("Other Mounted Folders"))
+            for mount in others {
+                appendDriveRow(name: mount.name, device: mount.device, address: mount.address, mount: mount,
+                               title: "\(mount.name) · \(mount.device)", to: sub)
+            }
         }
 
         sub.addItem(.separator())
@@ -2705,7 +2752,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -2756,6 +2803,20 @@ private extension AppDelegate {
     }
 
     @objc func toggleConnection() {
+        driveMounts = DriveMount.current()
+        if running && !driveMounts.isEmpty {
+            guard confirmAction(
+                title: "Eject Taildrive folders first?",
+                message: "Finder can stop responding if Tailscale disconnects while these folders are mounted: \(driveMounts.map(\.name).joined(separator: ", ")).",
+                confirmTitle: "Eject and Disconnect"
+            ) else { return }
+            ejectDrives(driveMounts) { [weak self] succeeded in if succeeded { self?.changeConnection() } }
+            return
+        }
+        changeConnection()
+    }
+
+    private func changeConnection() {
         runControl(running ? ["down"] : ["up"],
                    successTitle: running ? "Tailscale Disconnected" : "Tailscale Connection Requested",
                    successMessage: running ? "Disconnected from Tailscale." : "Updating connection status.")
@@ -3211,6 +3272,74 @@ private extension AppDelegate {
             return nil
         }
         return name
+    }
+
+    @objc func mountDrive(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? DriveTarget else { return }
+        mountDrive(target, thenOpen: false)
+    }
+
+    @objc func openDrive(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? DriveTarget else { return }
+        if let path = target.path { showInFinder(path) } else { mountDrive(target, thenOpen: true) }
+    }
+
+    @objc func ejectDrive(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? DriveTarget, let path = target.path else { return }
+        ejectDrives([DriveMount(address: target.address, path: path)]) { [weak self] succeeded in
+            if succeeded { self?.notify("Folder Ejected", "Ejected \(target.name).") }
+        }
+    }
+
+    // Finder reads the folder. Trayscale never looks inside a mounted volume, so
+    // macOS has no reason to ask for network volume access after each update.
+    private func showInFinder(_ path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    private func mountDrive(_ target: DriveTarget, thenOpen: Bool) {
+        guard !terminating, !sleeping, let url = URL(string: target.address),
+              driveActionsInFlight.insert(target.address).inserted else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Taildrive identifies this Mac by its tailnet connection. Connecting as
+            // a guest without system dialogs keeps passwords and the keychain out of it.
+            let openOptions = NSMutableDictionary()
+            openOptions[kNAUIOptionKey] = kNAUIOptionNoUI
+            openOptions[kNetFSUseGuestKey] = true
+            var mountPoints: Unmanaged<CFArray>?
+            let code = NetFSMountURLSync(url as CFURL, nil, nil, nil, openOptions, nil, &mountPoints)
+            let created = (mountPoints?.takeRetainedValue() as? [String])?.first
+            let path = created ?? (code == EEXIST ? DriveMount.current().first { $0.matches(target.address) }?.path : nil)
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                self.driveActionsInFlight.remove(target.address)
+                self.updateDriveMounts()
+                guard let path else {
+                    self.notify("Folder Not Mounted", "macOS could not mount \(target.name) (error \(code)). Check that the device is online and still shares the folder.")
+                    return
+                }
+                if thenOpen { self.showInFinder(path) }
+                else { self.notify("Folder Mounted", "\(target.name) is at \(path).") }
+            }
+        }
+    }
+
+    private func ejectDrives(_ mounts: [DriveMount], completion: @escaping (Bool) -> Void) {
+        guard let mount = mounts.first else { completion(true); return }
+        guard driveActionsInFlight.insert(mount.address).inserted else { completion(false); return }
+        FileManager.default.unmountVolume(at: URL(fileURLWithPath: mount.path, isDirectory: true), options: [.withoutUI]) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, !self.terminating else { return }
+                self.driveActionsInFlight.remove(mount.address)
+                self.updateDriveMounts()
+                if let error {
+                    self.notify("Folder Not Ejected", "\(mount.name) may still be in use. Close its files and try again. \(error.localizedDescription)")
+                    completion(false)
+                } else {
+                    self.ejectDrives(Array(mounts.dropFirst()), completion: completion)
+                }
+            }
+        }
     }
 
     @objc func addDriveShare() {
@@ -3962,7 +4091,7 @@ extension AppDelegate {
                      preventSleep: Bool = false, sleepToggleInFlight: Bool = false,
                      serveConfig: ServeConfig? = nil, serveError: String? = nil,
                      driveShares: [DriveShare]? = nil, remoteDrives: RemoteDriveListing? = nil,
-                     remoteDriveError: String? = nil, sleepTimerEnd: Date? = nil) -> NSMenu {
+                     remoteDriveError: String? = nil, driveMounts: [DriveMount] = [], sleepTimerEnd: Date? = nil) -> NSMenu {
         self.status = status
         self.preferences = preferences
         self.routingStatus = routing
@@ -3973,6 +4102,7 @@ extension AppDelegate {
         self.driveShares = driveShares
         self.remoteDrives = remoteDrives
         self.remoteDriveError = remoteDriveError
+        self.driveMounts = driveMounts
         self.sleepTimerEnd = sleepTimerEnd
         daemonReachable = status != nil
         running = status?.backendState == "Running"

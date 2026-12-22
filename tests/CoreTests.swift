@@ -530,12 +530,20 @@ struct CoreTests {
                "Taildrive decodes names, full links and other namespace prefixes")
         expect((try? TaildriveListing.children(of: ["example.com", "n"], in: listing(["/example.com/other/x/", "/example.com/n/x/y/", "/example.com/n/%2e%2e/", "/example.com/n/a%2Fb/", "/example.com/n/a%0Ab/"]))) == [],
                "Taildrive ignores links outside the folder and unsafe names")
+        expect((try? TaildriveListing.children(of: ["my 100% net", "n"], in: listing(["/my 100% net/n/", "/my 100% net/n/my%20docs/"]))) == ["my docs"] &&
+               (try? TaildriveListing.children(of: ["my 100% net"], in: listing(["/my%20100%25%20net/n/"]))) == ["n"],
+               "Taildrive accepts parent paths with or without encoding")
         for body in ["", "taildrive not enabled", "<html></html>", "<D:multistatus xmlns:D=\"DAV:\">"] {
             expect((try? TaildriveListing.children(of: [], in: Data(body.utf8))) == nil, "an unreadable Taildrive answer is an error, not an empty list")
         }
         expect(TaildriveListing.address(["example.com", "n", "my docs (1)"])?.hasPrefix("http://100.100.100.100:8080/example.com/n/my%20docs%20") == true &&
                TaildriveListing.address(["a/b", "c?d#e"]) == "http://100.100.100.100:8080/a%2Fb/c%3Fd%23e" &&
                TaildriveListing.address(["example.com", ".."]) == nil, "Taildrive addresses are encoded and cannot leave the share")
+
+        let driveMount = DriveMount(address: "http://100.100.100.100:8080/example.com/n/my%20docs/", path: "/Volumes/my docs")
+        expect(driveMount.matches("http://100.100.100.100:8080/example.com/n/my%20docs") && driveMount.name == "my docs" && driveMount.device == "n" &&
+               !driveMount.matches("http://100.100.100.100:8080/example.com/n/my") && !driveMount.matches("http://127.0.0.1:8080/example.com/n/my%20docs"),
+               "mounted folders are matched by their full Taildrive address")
 
         // Approval links and post-command confirmation
         let approval = "\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n"

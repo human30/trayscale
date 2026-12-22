@@ -1,3 +1,16 @@
+# Trayscale v3.1.0 validation
+
+Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7. The release DMG was built and tested on the same Mac.
+
+- `bash script/test.sh`, `bash install.sh --build-only` and `bash script/build_dmg.sh` passed.
+- The Taildrive lookup ran against a live tailnet and found three available devices. None of them shared a folder with this Mac.
+- The app's lookup, mount and eject code ran against the Taildrive server code from Tailscale 1.106.3 on this Mac. A read-write folder with a space in its name and a read-only folder were listed, mounted, shown as mounted and ejected. Mounting twice, a missing folder and a device that disappeared while mounted were also covered.
+- No keychain, password or network volume prompt appeared in the system log during those runs.
+
+Not exercised: mounting a folder from another physical device, and ejecting folders through the Disconnect Tailscale prompt.
+
+---
+
 # Trayscale v3.0.0 validation
 
 Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7.

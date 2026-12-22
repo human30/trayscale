@@ -1391,6 +1391,41 @@ struct RemoteDriveListing: Equatable {
     let machines: [RemoteDriveMachine]
 }
 
+// A Taildrive folder that macOS has mounted, whether from Trayscale or Finder.
+struct DriveMount: Equatable {
+    let address: String
+    let path: String
+
+    private var components: [String] {
+        guard address.hasPrefix(TaildriveListing.baseAddress) else { return [] }
+        return address.dropFirst(TaildriveListing.baseAddress.count).split(separator: "/").map { $0.removingPercentEncoding ?? String($0) }
+    }
+    var name: String { components.last ?? "All folders" }
+    var device: String { components.count > 2 ? components[1] : "Taildrive" }
+
+    // macOS adds a trailing slash and may encode names differently.
+    func matches(_ other: String) -> Bool { components == DriveMount(address: other, path: "").components && !components.isEmpty }
+
+    // Reads the kernel's mount table without contacting any server, so an
+    // unreachable device cannot block the menu.
+    static func current() -> [DriveMount] {
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&buffer, MNT_NOWAIT)
+        guard count > 0, let buffer else { return [] }
+        defer { free(buffer) }
+        func text<T>(_ field: T) -> String {
+            withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        return (0..<Int(count)).compactMap { index in
+            let entry = buffer[index]
+            let address = text(entry.f_mntfromname)
+            guard text(entry.f_fstypename) == "webdav",
+                  address == TaildriveListing.baseAddress || address.hasPrefix(TaildriveListing.baseAddress + "/") else { return nil }
+            return DriveMount(address: address, path: text(entry.f_mntonname))
+        }
+    }
+}
+
 // Taildrive presents the tailnet as WebDAV folders: /tailnet/device/share.
 enum TaildriveListing {
     static let baseAddress = "http://100.100.100.100:8080"
@@ -1420,11 +1455,17 @@ enum TaildriveListing {
         }
         var names: [String] = []
         for href in reader.hrefs {
-            // Split before decoding so an encoded slash cannot add a path level.
-            let raw = (URLComponents(string: href)?.percentEncodedPath ?? "").split(separator: "/").map(String.init)
-            let parts = raw.compactMap(\.removingPercentEncoding)
-            guard parts.count == raw.count, parts.count == parent.count + 1, Array(parts.dropLast()) == parent,
-                  let name = parts.last, name != ".", name != "..", !name.contains("/"),
+            var path = Substring(href)
+            if let scheme = path.range(of: "://") {
+                path = path[scheme.upperBound...].drop { $0 != "/" }
+            }
+            // Taildrive encodes the last name but can leave the parent path as is, so
+            // compare each parent name both ways. Split first: an encoded slash must
+            // not add a path level.
+            let raw = path.split(separator: "/").map(String.init)
+            guard raw.count == parent.count + 1,
+                  zip(raw, parent).allSatisfy({ $0 == $1 || $0.removingPercentEncoding == $1 }),
+                  let name = raw.last?.removingPercentEncoding, name != ".", name != "..", !name.contains("/"),
                   !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
                   !names.contains(name) else { continue }
             names.append(name)
