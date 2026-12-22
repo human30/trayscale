@@ -177,7 +177,7 @@ fi
 TASK_ARCH="$(/usr/bin/uname -m)"
 case "$TASK_ARCH" in arm64|x86_64) ;; *) fail "Unsupported Mac architecture: $TASK_ARCH" ;; esac
 SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)" || fail "macOS SDK not found."
-for source_file in Trayscale.swift TrayscaleCore.swift RoutePolicy.swift RouteHelperProtocol.swift RouteHelperClient.swift TrayscaleRouteHelper.swift script/install_route_helper.sh script/uninstall_route_helper.sh; do
+for source_file in Trayscale.swift TrayscaleCore.swift FileDrawer.swift RoutePolicy.swift RouteHelperProtocol.swift RouteHelperClient.swift TrayscaleRouteHelper.swift script/install_route_helper.sh script/uninstall_route_helper.sh; do
     [ -f "$ROOT_DIR/$source_file" ] || fail "Missing source file: $source_file"
 done
 WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/trayscale-check.XXXXXX")"
@@ -272,7 +272,7 @@ say "Building Swift binary ($TASK_ARCH, macOS 13+)..."
 /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O \
     -sdk "$SDK_PATH" -target "$TASK_ARCH-apple-macosx13.0" \
     -framework Cocoa -framework UserNotifications \
-    "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" \
+    "$ROOT_DIR/Trayscale.swift" "$ROOT_DIR/TrayscaleCore.swift" "$ROOT_DIR/FileDrawer.swift" \
     "$ROOT_DIR/RouteHelperProtocol.swift" "$ROOT_DIR/RouteHelperClient.swift" \
     -o "$CONTENTS/MacOS/$APP_NAME"
 
@@ -308,8 +308,8 @@ plist_string CFBundleName "$APP_NAME"
 plist_string CFBundleDisplayName "$APP_NAME"
 plist_string CFBundlePackageType APPL
 if [ "$ICON_CREATED" -eq 1 ]; then plist_string CFBundleIconFile AppIcon; fi
-plist_string CFBundleShortVersionString 3.1.0
-plist_string CFBundleVersion 3.1.0
+plist_string CFBundleShortVersionString 3.2.0
+plist_string CFBundleVersion 3.2.0
 plist_string LSMinimumSystemVersion 13.0
 plist_string NSPrincipalClass NSApplication
 plist_string NSDownloadsFolderUsageDescription 'Save files received via Taildrop to your Downloads folder.'

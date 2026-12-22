@@ -14,9 +14,11 @@ private struct DropSelection {
     let excluded: [String]
 }
 
-private struct SendRequest {
+private struct DrawerSendRequest {
     let target: TransferTarget
-    let selection: DropSelection
+    let ids: [UUID]
+    // Files that leave the drawer once this transfer succeeds.
+    let removing: Set<UUID>
 }
 
 private struct RecentNotice {
@@ -467,11 +469,12 @@ private final class StatusBarDropView: NSView {
     var onClick: (() -> Void)?
     var onRightClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
-    var onDrop: (([URL]) -> Void)?
+    // The flag is true when Option is held: collect the files without a menu.
+    var onDrop: ((NSPasteboard, Bool) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes(DrawerIntake.types)
         setAccessibilityElement(false)
     }
 
@@ -501,13 +504,8 @@ private final class StatusBarDropView: NSView {
 
     override func rightMouseDown(with event: NSEvent) { onRightClick?() }
 
-    private func urls(_ sender: NSDraggingInfo) -> [URL] {
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        return sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
-    }
-
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSourceOperationMask.contains(.copy), !urls(sender).isEmpty else { return [] }
+        guard sender.draggingSourceOperationMask.contains(.copy), DrawerIntake.accepts(sender.draggingPasteboard) else { return [] }
         onHover?(true)
         return .copy
     }
@@ -519,13 +517,11 @@ private final class StatusBarDropView: NSView {
     override func draggingExited(_ sender: NSDraggingInfo?) { onHover?(false) }
     override func draggingEnded(_ sender: NSDraggingInfo) { onHover?(false) }
 
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !urls(sender).isEmpty }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { DrawerIntake.accepts(sender.draggingPasteboard) }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         onHover?(false)
-        let dropped = urls(sender)
-        guard !dropped.isEmpty else { return false }
-        onDrop?(dropped)
+        onDrop?(sender.draggingPasteboard, NSEvent.modifierFlags.contains(.option))
         return true
     }
 }
@@ -818,7 +814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controlStatusLabel: String?
     private var sends: [UUID: (String, CancellationToken)] = [:]
     private var validatingSelection = false
-    private var dropGeneration = 0
+    private var drawer = FileDrawer(directory: FileDrawer.defaultDirectory)
+    private var drawerWindow: DrawerWindow?
 
     // State is owned exclusively by the main thread. No blocking CLI call runs here.
     private var inboxGeneration = 0
@@ -953,9 +950,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dropView.onClick = { [weak self] in self?.openMainMenu() }
             dropView.onRightClick = { [weak self] in self?.toggleSleepPrevention() }
             dropView.onHover = { [weak self] value in self?.hovering = value; self?.updateIcon() }
-            dropView.onDrop = { [weak self] urls in self?.validateSelection(urls, target: nil) }
+            dropView.onDrop = { [weak self] pasteboard, quiet in self?.receiveDrop(pasteboard, quiet: quiet) }
             button.addSubview(dropView)
         }
+        drawer.onChange = { [weak self] in self?.drawerChanged() }
+        drawer.onError = { [weak self] in self?.notify("File Drawer Problem", $0) }
+        drawer.load()
         updateIcon()
         notifier?.requestPermission()
         startBusWatcher()
@@ -1266,8 +1266,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let icon = TrayscaleIcons.menuBarIcon(state: iconState, preventSleep: preventSleepEnabled)
             icon.accessibilityDescription = "Tailscale"
             button.image = icon
-            button.title = ""
             lastIcon = iconKey
+        }
+        let badge = drawer.items.isEmpty ? "" : " \(drawer.items.count)"
+        if button.title != badge {
+            button.imagePosition = badge.isEmpty ? .imageOnly : .imageLeft
+            button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            button.title = badge
+            statusItem.length = badge.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
         }
         button.highlight(hovering || openMenu != nil)
         let state = daemonReachable ? (running ? "Connected" : "Disconnected") : "Checking daemon connection"
@@ -1276,7 +1282,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let routingSuffix = hasExit ? " · Exit routing: \(routingSummary)" : ""
         let sleepSuffix = sleepToggleInFlight ? " · Updating Prevent Sleep…" : (preventSleepEnabled ? " · Prevent Sleep" : "")
         let controlSuffix = controlStatusLabel.map { " · \($0)" } ?? ""
-        let detail = "Tailscale: \(state)\(routingSuffix)\(sleepSuffix)\(transferSuffix)\(controlSuffix)"
+        let drawerSuffix = drawer.items.isEmpty ? "" : " · File Drawer: \(drawer.countLabel)"
+        let detail = "Tailscale: \(state)\(routingSuffix)\(sleepSuffix)\(transferSuffix)\(controlSuffix)\(drawerSuffix)"
         if button.toolTip != detail {
             button.toolTip = detail
             button.setAccessibilityLabel(detail)
@@ -1973,6 +1980,7 @@ private extension AppDelegate {
 
     func populateMainMenu(_ menu: NSMenu) {
         menu.removeAllItems()
+        appendDrawerRow(to: menu)
         let ip = status?.selfNode?.primaryAddress
         let headline: String
         if !daemonReachable { headline = statusRefresh.inFlight ? "Checking Tailscale status…" : "Unable to connect to tailscaled" }
@@ -2283,6 +2291,43 @@ private extension AppDelegate {
         sub.addItem(.separator())
         sub.addItem(copyMenuItem(label: "Taildrive Address", value: TaildriveListing.baseAddress))
         sub.items.last?.toolTip = "Opens every folder shared with this Mac. \(copyHint)"
+    }
+
+    // Shown first, and only while the drawer holds something.
+    func appendDrawerRow(to menu: NSMenu) {
+        guard !drawer.items.isEmpty else { return }
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        sub.addItem(item("Open File Drawer", #selector(openDrawer), symbol: "tray.full"))
+        let ids = drawer.items.map(\.id).filter { !drawer.missing.contains($0) }
+        appendRoot("Send All", submenu: drawerSendMenu(ids: ids), to: sub, symbol: "paperplane")
+        sub.items.last?.isEnabled = !ids.isEmpty
+        sub.addItem(.separator())
+        let clear = item("Clear File Drawer", #selector(clearDrawer), symbol: "trash")
+        clear.toolTip = "Original files stay where they are, and copies move to the Trash."
+        sub.addItem(clear)
+        appendRoot("File Drawer · \(drawer.countLabel)", submenu: sub, to: menu, symbol: "tray.full",
+                   action: #selector(openDrawer), toolTip: "Click to open the File Drawer.")
+        menu.addItem(.separator())
+    }
+
+    private func appendRecipients(ids: [UUID], removing: Set<UUID>, to menu: NSMenu) {
+        guard daemonReachable, running else { menu.addItem(item("Connect Tailscale to send files")); return }
+        if ownPeers.isEmpty { menu.addItem(item("No eligible devices on your account")) }
+        for peer in ownPeers {
+            let entry = item(peerMenuTitle(peer), #selector(sendFromDrawer(_:)), enabled: peer.sendUnavailableReason == nil)
+            entry.toolTip = peer.sendUnavailableReason ?? peer.primaryAddress
+            entry.representedObject = peer.transferTarget.map { DrawerSendRequest(target: $0, ids: ids, removing: removing) }
+            menu.addItem(entry)
+        }
+    }
+
+    // Files chosen in the drawer stay there after sending, so they can go to more devices.
+    func drawerSendMenu(ids: [UUID]) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        appendRecipients(ids: ids, removing: [], to: menu)
+        return menu
     }
 
     func copyMenuItem(label: String, value: String) -> NSMenuItem {
@@ -2752,7 +2797,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -3699,21 +3744,18 @@ private extension AppDelegate {
         validateSelection(panel.urls, target: target)
     }
 
-    func validateSelection(_ urls: [URL], target: TransferTarget?) {
+    func validateSelection(_ urls: [URL], target: TransferTarget) {
         guard !terminating else { return }
         guard !validatingSelection else {
             notify("Checking Files", "Already validating previously selected files. Please try again shortly.")
             return
         }
         validatingSelection = true
-        dropGeneration += 1
-        let generation = dropGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let selected = FileSelectionValidator.validate(urls)
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.validatingSelection = false
-                guard generation == self.dropGeneration else { return }
                 guard !selected.paths.isEmpty else {
                     self.notify("No Sendable Files", selected.excluded.prefix(8).joined(separator: "\n"))
                     return
@@ -3721,54 +3763,123 @@ private extension AppDelegate {
                 if !selected.excluded.isEmpty {
                     self.notify("Some Items Excluded", selected.excluded.prefix(8).joined(separator: "\n"), system: false)
                 }
-                if let target { self.send(selected, to: target) }
-                else if self.daemonReachable && self.running { self.showTargetMenu(selected) }
-                else {
-                    self.refreshStatus { [weak self] in
-                        guard let self, self.dropGeneration == generation else { return }
-                        if self.daemonReachable && self.running { self.showTargetMenu(selected) }
-                        else { self.notify("Taildrop Unavailable", "Please check your Tailscale connection.") }
-                    }
+                self.send(selected, to: target)
+            }
+        }
+    }
+
+    // Everything dropped on the icon is in the drawer before a menu appears, so
+    // closing the menu, losing the connection or a failed transfer never loses it.
+    func receiveDrop(_ pasteboard: NSPasteboard, quiet: Bool) {
+        guard !terminating else { return }
+        drawer.add(DrawerIntake(pasteboard)) { [weak self] batch in
+            guard let self, !self.terminating else { return }
+            guard !batch.ids.isEmpty else {
+                self.notify("Nothing Added to the File Drawer", batch.problems.prefix(8).joined(separator: "\n"))
+                return
+            }
+            if !batch.problems.isEmpty {
+                self.notify("Some Items Were Not Added", batch.problems.prefix(8).joined(separator: "\n"))
+            }
+            if quiet || batch.late || self.openMenu != nil {
+                self.notify("Added to the File Drawer", "The drawer now has \(self.drawer.countLabel).")
+            } else if self.daemonReachable && self.running {
+                self.queueDropMenu(batch)
+            } else {
+                self.refreshStatus { [weak self] in
+                    guard let self else { return }
+                    if self.daemonReachable && self.running { self.queueDropMenu(batch) }
+                    else { self.notify("Kept in the File Drawer", "Tailscale is not connected. Open the File Drawer to send the files later.") }
                 }
             }
         }
     }
 
-    func showTargetMenu(_ selection: DropSelection) {
-        guard openMenu == nil else {
-            notify("Close Menu First", "Please close the open menu before dropping files again.")
-            return
-        }
+    // Start from the run loop: a menu opened inside a main-queue block stalls refreshes.
+    private func queueDropMenu(_ batch: DrawerBatch) {
+        perform(#selector(showDropMenu(_:)), with: batch, afterDelay: 0, inModes: [.common])
+    }
+
+    @objc func showDropMenu(_ batch: DrawerBatch) {
+        guard !terminating, openMenu == nil else { return }
+        presentMenu(dropMenu(for: batch))
+    }
+
+    func dropMenu(for batch: DrawerBatch) -> NSMenu {
         let menu = NSMenu()
-        let summary = selection.paths.count == 1
-            ? cleanLabel(URL(fileURLWithPath: selection.paths[0]).lastPathComponent)
-            : "\(selection.paths.count) files"
-        menu.addItem(item("Send to: \(summary)"))
-        if !selection.excluded.isEmpty {
-            let count = selection.excluded.count
-            menu.addItem(item("Excluded \(count) \(count == 1 ? "item" : "items") (folders, unreadable files, etc.)"))
-        }
+        menu.autoenablesItems = false
+        let names = batch.ids.compactMap { drawer.item($0)?.name }
+        menu.addItem(item("Send to: \(names.count == 1 ? cleanLabel(names[0]) : "\(names.count) items")"))
         menu.addItem(.separator())
-        if ownPeers.isEmpty { menu.addItem(item("No eligible devices on your account")) }
-        for peer in ownPeers {
-            let entry = item(peerMenuTitle(peer), #selector(sendDropped(_:)), enabled: peer.sendUnavailableReason == nil)
-            entry.toolTip = peer.sendUnavailableReason ?? peer.primaryAddress
-            entry.representedObject = peer.transferTarget.map { SendRequest(target: $0, selection: selection) }
-            menu.addItem(entry)
-        }
+        appendRecipients(ids: batch.ids, removing: batch.newIDs, to: menu)
         menu.addItem(.separator())
-        menu.addItem(item("Cancel", #selector(dismissMenu)))
-        presentMenu(menu)
+        let all = drawer.items.map(\.id).filter { !drawer.missing.contains($0) }
+        if all.count > batch.ids.count {
+            appendRoot("Send Entire Drawer (\(all.count))", submenu: drawerSendMenu(ids: all), to: menu, symbol: "tray.full")
+        }
+        let keep = item("Keep in File Drawer", #selector(dismissMenu), symbol: "tray.and.arrow.down")
+        keep.toolTip = "Closing this menu also keeps the files."
+        menu.addItem(keep)
+        if !batch.newIDs.isEmpty {
+            let discard = item("Don't Keep", #selector(discardDrop(_:)), symbol: "xmark")
+            discard.representedObject = batch
+            menu.addItem(discard)
+        }
+        return menu
     }
 
     @objc func dismissMenu() { openMenu?.cancelTracking() }
 
-    @objc func sendDropped(_ sender: NSMenuItem) {
-        guard let request = sender.representedObject as? SendRequest else { return }
-        send(request.selection, to: request.target)
+    @objc func discardDrop(_ sender: NSMenuItem) {
+        guard let batch = sender.representedObject as? DrawerBatch else { return }
+        drawer.remove(batch.newIDs, copies: .trash)
     }
 
-    func send(_ selection: DropSelection, to target: TransferTarget) {
+    @objc func sendFromDrawer(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? DrawerSendRequest else { return }
+        let items = request.ids.compactMap { drawer.item($0) }.filter { !drawer.missing.contains($0.id) }
+        guard !items.isEmpty else {
+            notify("Nothing to Send", "The files could not be found.")
+            return
+        }
+        send(DropSelection(paths: items.map(\.path), excluded: []), to: request.target, drawerItems: items, removing: request.removing)
+    }
+
+    private func drawerChanged() {
+        drawerWindow?.reload()
+        updateIcon()
+        updateOpenMainMenu()
+    }
+
+    @objc func openDrawer() {
+        if drawerWindow == nil {
+            let window = DrawerWindow(drawer: drawer)
+            window.makeSendMenu = { [weak self] in self?.drawerSendMenu(ids: $0) ?? NSMenu() }
+            window.onDrop = { [weak self] in self?.receiveWindowDrop($0) }
+            window.onBlocked = { [weak self] in self?.explainDrawerInUse() }
+            drawerWindow = window
+        }
+        drawerWindow?.show(near: statusItem?.button)
+    }
+
+    // Dropping into the open window only collects files.
+    private func receiveWindowDrop(_ pasteboard: NSPasteboard) {
+        drawer.add(DrawerIntake(pasteboard)) { [weak self] batch in
+            if !batch.problems.isEmpty {
+                self?.notify("Some Items Were Not Added", batch.problems.prefix(8).joined(separator: "\n"))
+            }
+        }
+    }
+
+    @objc func clearDrawer() {
+        if !drawer.remove(Set(drawer.items.map(\.id)), copies: .trash) { explainDrawerInUse() }
+    }
+
+    private func explainDrawerInUse() {
+        notify("Some Files Are Being Sent", "They stay in the File Drawer until the transfer ends.")
+    }
+
+    func send(_ selection: DropSelection, to target: TransferTarget, drawerItems: [DrawerItem] = [], removing: Set<UUID> = []) {
         guard !terminating, !sleeping, running, daemonReachable else {
             notify("Taildrop Unavailable", "Tailscale is not connected.")
             return
@@ -3784,6 +3895,7 @@ private extension AppDelegate {
         let id = UUID()
         let token = CancellationToken()
         sends[id] = (target.name, token)
+        drawer.beginUse(drawerItems.map(\.id))
         updateIcon()
         let count = selection.paths.count
         let fileLabel = "\(count) \(count == 1 ? "file" : "files")"
@@ -3796,7 +3908,16 @@ private extension AppDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // A file picker can stay open across a profile or peer change.
             // Check the current account, node identity and address before sending.
+            let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("trayscale-send-\(id.uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: workspace) }
+            var paths = selection.paths
             do {
+                if !drawerItems.isEmpty {
+                    paths = try FileDrawer.pathsForSending(drawerItems, workspace: workspace) {
+                        ProcessExecutor.shared.run(executable: $0, arguments: $1, timeout: nil, cancellation: token)
+                    }
+                }
+                // Compressing a folder can take a while, so check the recipient last.
                 let live = try currentClient.status(cancellation: token)
                 guard live.containsRecipient(target) else {
                     throw TailscaleClientError.invalidResponse("Recipient changed. Select the device again.")
@@ -3805,16 +3926,19 @@ private extension AppDelegate {
                 DispatchQueue.main.async {
                     guard let self, !self.terminating else { return }
                     self.sends.removeValue(forKey: id)
+                    self.drawer.endUse(drawerItems.map(\.id))
                     self.updateIcon()
                     self.notify(token.isCancelled ? "Taildrop Send Cancelled" : "Taildrop Send Failed", error.localizedDescription)
                 }
                 return
             }
-            let args = ["file", "cp", "--"] + selection.paths + [target.cliDestination]
+            let args = ["file", "cp", "--"] + paths + [target.cliDestination]
             let result = currentClient.runCLI(args, timeout: nil, cancellation: token)
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.sends.removeValue(forKey: id)
+                self.drawer.endUse(drawerItems.map(\.id))
+                if result.succeeded { self.drawer.remove(removing, copies: .delete) }
                 self.updateIcon()
                 if result.succeeded {
                     self.notify("Taildrop Send Complete", "Sent \(fileLabel) to \(target.name).")
@@ -4110,6 +4234,12 @@ extension AppDelegate {
         mainMenu.autoenablesItems = false
         menuNeedsUpdate(mainMenu)
         return mainMenu
+    }
+
+    func fixtureUseDrawer(_ replacement: FileDrawer) { drawer = replacement }
+    func fixtureDropMenu(_ batch: DrawerBatch) -> NSMenu { dropMenu(for: batch) }
+    static func fixtureDrawerSend(_ item: NSMenuItem?) -> (ids: [UUID], removing: Set<UUID>)? {
+        (item?.representedObject as? DrawerSendRequest).map { ($0.ids, $0.removing) }
     }
 
     static func fixtureCopyValue(_ item: NSMenuItem?) -> String? {

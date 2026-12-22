@@ -126,6 +126,129 @@ struct MenuTests {
         expect(!choice.matches(selfCollision), "reject peer whose IP collides with Self TailscaleIPs")
     }
 
+    final class PromiseSource: NSObject, NSFilePromiseProviderDelegate {
+        func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType type: String) -> String { "promised.txt" }
+        func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
+            do { try Data("promised".utf8).write(to: url); completionHandler(nil) } catch { completionHandler(error) }
+        }
+    }
+
+    static func testDrawer(app: AppDelegate, status: TailscaleStatus, preferences: DaemonPreferences, routing: RouteHelperStatus) throws {
+        let files = FileManager.default
+        // Temporary locations are copied, so originals must live elsewhere.
+        let root = URL(fileURLWithPath: files.currentDirectoryPath).appendingPathComponent(".drawer-test-\(UUID().uuidString)")
+        try files.createDirectory(at: root.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let original = root.appendingPathComponent("original.txt")
+        try Data("original".utf8).write(to: original)
+        try Data("inside".utf8).write(to: root.appendingPathComponent("folder/inside.txt"))
+        let store = root.appendingPathComponent("store")
+        let drawer = FileDrawer(directory: store)
+        func wait(_ seconds: TimeInterval = 5, until done: () -> Bool) {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        }
+        func drop(_ fill: (NSPasteboard) -> Void) -> DrawerBatch? {
+            let pasteboard = NSPasteboard(name: NSPasteboard.Name("trayscale-test-\(UUID().uuidString)"))
+            defer { pasteboard.releaseGlobally() }
+            pasteboard.clearContents()
+            fill(pasteboard)
+            var result: DrawerBatch?
+            drawer.add(DrawerIntake(pasteboard)) { result = $0 }
+            wait { result != nil }
+            return result
+        }
+        func leaves(_ url: URL) -> Bool { files.fileExists(atPath: url.path) }
+
+        let first = drop { $0.writeObjects([original as NSURL, root.appendingPathComponent("folder") as NSURL]) }
+        expect(first?.newIDs.count == 2 && drawer.items.map(\.isCopy) == [false, false] && drawer.items.map(\.isDirectory) == [false, true] &&
+               drawer.countLabel == "2 items", "saved files and folders are remembered without copying")
+        let again = drop { $0.writeObjects([original as NSURL]) }
+        expect(again?.ids.count == 1 && again?.newIDs.isEmpty == true && drawer.items.count == 2, "dropping the same file again does not duplicate it")
+
+        let temporary = files.temporaryDirectory.appendingPathComponent("trayscale-drawer-\(UUID().uuidString).txt")
+        try Data("temporary".utf8).write(to: temporary)
+        let copied = drop { $0.writeObjects([temporary as NSURL]) }
+        try files.removeItem(at: temporary)
+        let copy = copied?.ids.first.flatMap(drawer.item)
+        expect(copy?.isCopy == true && (try? String(contentsOf: copy!.url, encoding: .utf8)) == "temporary", "a file in a temporary folder is kept as a copy")
+        let image = NSImage(size: NSSize(width: 4, height: 4), flipped: false) { NSColor.red.setFill(); $0.fill(); return true }
+        let picture = drop { $0.writeObjects([image]) }.flatMap { $0.ids.first }.flatMap(drawer.item)
+        expect(picture?.isCopy == true && picture?.name.hasSuffix(".png") == true && NSImage(contentsOf: picture!.url) != nil, "image data is saved as a PNG")
+        let link = drop { $0.writeObjects([URL(string: "https://example.com/a.png")! as NSURL]) }
+        expect(link?.ids.isEmpty == true && link?.problems.isEmpty == false, "a web address is refused with a reason and is not downloaded")
+
+        // macOS delivers promised files only during a real drag, so check recognition here.
+        let source = PromiseSource()
+        let promiseBoard = NSPasteboard(name: NSPasteboard.Name("trayscale-test-\(UUID().uuidString)"))
+        promiseBoard.clearContents()
+        promiseBoard.writeObjects([NSFilePromiseProvider(fileType: "public.plain-text", delegate: source)])
+        let promise = DrawerIntake(promiseBoard)
+        promiseBoard.releaseGlobally()
+        expect(promise.promises.count == 1 && promise.files.isEmpty && promise.problems.isEmpty, "a promised file is recognized")
+
+        // Restart
+        let count = drawer.items.count
+        let reopened = FileDrawer(directory: store)
+        reopened.load()
+        expect(reopened.items == drawer.items && count == 4, "the drawer survives a restart")
+        let moved = root.appendingPathComponent("renamed.txt")
+        try files.moveItem(at: original, to: moved)
+        reopened.refresh()
+        wait { reopened.items.contains { $0.name == "renamed.txt" } }
+        expect(reopened.items.contains { $0.name == "renamed.txt" } && reopened.missing.isEmpty, "a renamed original is still found")
+        try files.moveItem(at: moved, to: original)
+        try files.removeItem(at: store.appendingPathComponent("drawer.json"))
+        let recovered = FileDrawer(directory: store)
+        recovered.load()
+        expect(recovered.items.count == drawer.items.filter(\.isCopy).count, "copies are recovered if the list is lost")
+        try Data("not json".utf8).write(to: store.appendingPathComponent("drawer.json"))
+        let damaged = FileDrawer(directory: store)
+        damaged.load()
+        let stored = try files.contentsOfDirectory(atPath: store.path)
+        expect(damaged.items.count == drawer.items.filter(\.isCopy).count &&
+               stored.contains { $0.hasPrefix("drawer.unreadable") }, "a damaged list is set aside, not overwritten")
+
+        // Sending
+        let workspace = root.appendingPathComponent("work")
+        let run: (String, [String]) -> CommandResult = { ProcessExecutor.shared.run(executable: $0, arguments: $1, timeout: 20) }
+        let paths = try FileDrawer.pathsForSending(Array(drawer.items.prefix(2)), workspace: workspace, run: run)
+        let listing = run("/usr/bin/unzip", ["-l", paths[1]]).stdout
+        expect(paths[0] == original.path && paths[1].hasSuffix("/folder.zip") && listing.contains("folder/inside.txt"), "a folder is sent as a ZIP and files are sent as they are")
+
+        // Menus
+        app.fixtureUseDrawer(drawer)
+        let menu = app.fixtureMenu(status: status, preferences: preferences, routing: routing)
+        expect(menu.items.first?.title == "File Drawer · \(drawer.countLabel)" && menu.items.first?.action != nil &&
+               menu.items.first?.submenu?.item(withTitle: "Clear File Drawer") != nil, "the drawer is the first row while it holds files")
+        let whole = menu.items.first?.submenu?.item(withTitle: "Send All")?.submenu?.items.first { $0.title.contains("beta") }
+        expect(AppDelegate.fixtureDrawerSend(whole)?.ids.count == drawer.items.count && AppDelegate.fixtureDrawerSend(whole)?.removing.isEmpty == true,
+               "sending from the drawer keeps its files")
+        let dropMenu = app.fixtureDropMenu(first!)
+        let direct = AppDelegate.fixtureDrawerSend(dropMenu.items.first { $0.title.contains("beta") })
+        expect(direct?.ids == first?.ids && direct?.removing == first?.newIDs, "a direct send removes only the files from that drop")
+        expect(dropMenu.items.contains { $0.title == "Send Entire Drawer (\(drawer.items.count))" } && dropMenu.item(withTitle: "Keep in File Drawer") != nil &&
+               dropMenu.item(withTitle: "Don't Keep") != nil, "a drop can be sent, kept, discarded or sent with the whole drawer")
+        let repeatMenu = app.fixtureDropMenu(again!)
+        expect(repeatMenu.item(withTitle: "Don't Keep") == nil && AppDelegate.fixtureDrawerSend(repeatMenu.items.first { $0.title.contains("beta") })?.removing.isEmpty == true,
+               "files already in the drawer stay after another drop of the same file")
+
+        // Removing
+        guard let copy, let kept = picture else { return }
+        drawer.beginUse([copy.id])
+        expect(!drawer.remove([copy.id], copies: .delete) && leaves(copy.url), "a file being sent cannot be removed")
+        drawer.endUse([copy.id])
+        expect(drawer.remove([copy.id], copies: .delete), "it can be removed after the transfer")
+        wait { !leaves(copy.url) }
+        expect(!leaves(copy.url) && leaves(kept.url), "removing one copy leaves the others")
+        drawer.remove(Set(drawer.items.map(\.id)), copies: .delete)
+        wait { !leaves(kept.url) }
+        expect(!leaves(kept.url) && leaves(original) && leaves(root.appendingPathComponent("folder/inside.txt")), "clearing the drawer never touches originals")
+        expect(app.fixtureMenu(status: status, preferences: preferences, routing: routing).items.first?.title.hasPrefix("Connected") == true,
+               "an empty drawer has no menu row")
+        app.fixtureUseDrawer(FileDrawer(directory: store))
+    }
+
     static func main() throws {
         _ = NSApplication.shared
         let decoder = JSONDecoder()
@@ -467,6 +590,7 @@ struct MenuTests {
             let refused = (try? automatic.resolve(suggestion: suggestion(json), status: status, preferences: live)) == nil
             expect(refused, "an unusable recommendation or changed selection is refused")
         }
+        try testDrawer(app: app, status: status, preferences: prefs, routing: ready)
         if failures > 0 { exit(1) }
         print("All menu checks passed.")
     }
