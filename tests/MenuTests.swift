@@ -152,7 +152,7 @@ struct MenuTests {
         let shortcut = menu.item(withTitle: "Refresh Status")
         expect(shortcut?.isHidden == true && shortcut?.allowsKeyEquivalentWhenHidden == true && shortcut?.keyEquivalent == "r",
                "Command-R works from the top level without a visible row")
-        let send = submenu("Files")
+        let send = submenu("Taildrop")
         let recipients = (send?.items ?? []).filter { $0.representedObject is TransferTarget || $0.title.contains("missing") }
         expect(recipients.count == 3 && recipients.first?.title.contains("beta") == true,
                "Taildrop lists own devices only and puts online peers first")
@@ -271,10 +271,10 @@ struct MenuTests {
         expect(submenu("Exit Node")?.item(withTitle: "beta")?.isEnabled == false,
                "advertising and selecting an exit remain mutually exclusive")
         _ = app.fixtureMenu(status: nil, preferences: nil, routing: RouteHelperStatus())
-        expect(submenu("Devices") == nil && submenu("Exit Node") == nil && submenu("Files") != nil && submenu("Settings") != nil &&
+        expect(submenu("Devices") == nil && submenu("Exit Node") == nil && submenu("Taildrop") != nil && submenu("Settings") != nil &&
                submenu("Managed Exit Routing") != nil, "daemon loss removes stale devices but preserves helper access")
         expect(menu.item(withTitle: "Connect Tailscale")?.isEnabled == false &&
-               submenu("Files")?.item(withTitle: "Check Inbox Now")?.isEnabled == false,
+               submenu("Taildrop")?.item(withTitle: "Check Inbox Now")?.isEnabled == false,
                "daemon loss disables connection and inbox actions")
         expect(menu.items.filter { $0.title == "Quit Trayscale" }.count == 1, "rebuilding the menu never duplicates actions")
         let visibleRows = app.fixtureMenu(status: status, preferences: prefs, routing: ready).items.filter { !$0.isHidden && !$0.isSeparatorItem }
@@ -412,7 +412,7 @@ struct MenuTests {
                "relay endpoints, operator and admin console are reachable")
         let shareMenu = app.fixtureMenu(status: status, preferences: richPrefs, routing: ready,
                                         driveShares: [DriveShare(name: "docs", path: "/Users/Shared/docs")])
-        let shares = shareMenu.items.first { $0.title == "Files" }?.submenu?.items.first { $0.title == "Shared Folders (1)" }?.submenu
+        let shares = shareMenu.items.first { $0.title == "Taildrop" }?.submenu?.items.first { $0.title == "Shared Folders (1)" }?.submenu
         expect(shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Stop Sharing")?.isEnabled == true &&
                shares?.item(withTitle: "docs")?.submenu?.item(withTitle: "Rename…")?.isEnabled == true &&
                shares?.item(withTitle: "Share a Folder…")?.isEnabled == true, "Taildrive folders can be shared, renamed and removed")
