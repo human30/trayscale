@@ -12,7 +12,7 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 
 ## What's new in 3.0.0
 
-- **Shorter menu** — The connected menu now has 11 rows instead of 19. **Devices** includes this Mac, **Files** brings sending, receiving and shared folders together, **Account** holds sign-in and account actions, and less common options are grouped in **Settings**. Every action from 2.8.0 is still available. Click the connection row to copy this Mac's Tailscale IP.
+- **Shorter menu** — The connected menu now has 10 rows instead of 19. **Devices** includes this Mac, **Files** brings sending, receiving and shared folders together, **Account** holds sign-in and account actions, and less common options are grouped in **Settings**. Every action from 2.8.0 is still available. Click the connection row to copy this Mac's Tailscale IP.
 - **Prevent Sleep options** — Click **Prevent Sleep** to turn it on or off, or point at it to choose whether the Mac stays awake with the lid closed, keep the screen on so it does not lock while idle, or set a timer.
 - **Automatic Exit Node** — Let Tailscale pick the best available Exit Node after the same checks as a manual selection.
 - **Added settings** — Share folders with Taildrive, set the operator user and relay static endpoints, and remove saved accounts from this Mac.
