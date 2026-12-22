@@ -10,6 +10,10 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
 
+## Unreleased
+
+- The **Files** menu is now named **Taildrop**.
+
 ## What's new in 3.0.0
 
 - **Shorter menu** — The connected menu now has 10 rows instead of 19. **Devices** includes this Mac, **Files** brings sending, receiving and shared folders together, **Account** holds sign-in and account actions, and less common options are grouped in **Settings**. Every action from 2.8.0 is still available. Click the connection row to copy this Mac's Tailscale IP.
@@ -169,7 +173,7 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 - **Account**: switch, add, rename, re-authenticate, log out of or remove accounts, and open the Tailscale Admin Console. Health warnings appear at the top level when `tailscaled` reports them.
 
 ### Sending Files (Taildrop)
-- Drag and drop files from Finder onto the menu bar icon, or choose a device under **Files**.
+- Drag and drop files from Finder onto the menu bar icon, or choose a device under **Taildrop**.
 - Lists devices owned by your account (online peers first) and respects `TaildropTarget` availability reasons.
 - Excludes folders (suggests zipping), symlinks, and unreadable/non-regular files while sending valid files in mixed drops.
 - Supports IPv6 targets (`[IPv6]:`) and passes paths as individual arguments after `--` (never via shell interpolation).
@@ -177,12 +181,12 @@ If TailscaleTray is running when Trayscale starts, Trayscale shows an alert, act
 
 ### Receiving Files (Taildrop)
 - Auto-receive is enabled by default and can be toggled in the menu (persisted in `UserDefaults`).
-- Default destination is `~/Downloads` (configurable via **Files → Choose Download Folder…**).
+- Default destination is `~/Downloads` (configurable via **Taildrop → Choose Download Folder…**).
 - Uses a single cancellable LocalAPI long poll (`/localapi/v0/files/?waitsec=25`) instead of noisy CLI polling, and pauses during sleep.
 - Uses `--conflict=rename` to avoid overwriting existing files, and backs off on repeated errors.
 
 ### Shared Folders (Taildrive)
-- **Files → Shared Folders** lists, adds, renames and removes folders shared with your tailnet. Your tailnet policy must allow this Mac to share folders, and it decides who can open them. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
+- **Taildrop → Shared Folders** lists, adds, renames and removes folders shared with your tailnet. Your tailnet policy must allow this Mac to share folders, and it decides who can open them. [Taildrive guide](https://tailscale.com/kb/1369/taildrive)
 
 ### Connection & Exit Nodes
 

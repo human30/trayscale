@@ -2098,7 +2098,7 @@ private extension AppDelegate {
             files.addItem(.separator())
             appendDriveMenu(to: files)
         }
-        appendRoot("Files", submenu: files, to: menu, symbol: "folder",
+        appendRoot("Taildrop", submenu: files, to: menu, symbol: "folder",
                    toolTip: "Send and receive files with Taildrop, and share folders with Taildrive.")
     }
 
