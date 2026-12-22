@@ -308,7 +308,7 @@ enum ExitClearPlan: Equatable {
 private enum ControlOutcome {
     case alreadyClear
     case needsRecovery
-    case completed(CommandResult, RouteHelperResponse?, String?)
+    case completed(CommandResult, RouteHelperResponse?, String?, endpointConfirmed: Bool?)
 }
 
 extension EgressCheckResult {
@@ -740,7 +740,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sleepRefreshInFlight = false
     private var sleepToggleInFlight = false
     private var sleepStateGeneration = 0
-    private weak var sleepMenuItem: NSMenuItem?
+    private var menuOpenPending = false
+    private var openMenuNeedsUpdate = false
     private var periodicRefreshWork: DispatchWorkItem?
     private var routingPollWork: DispatchWorkItem?
     private var routingStatus: RouteHelperStatus? {
@@ -1073,6 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 else { self.stopInboxWait() }
                 self.updateIcon()
                 self.schedulePeriodicRefresh()
+                self.updateOpenMainMenu()
                 completions.forEach { $0() }
             }
         }
@@ -1120,11 +1122,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if case .success(let current) = currentResult {
                     self.currentProfileID = current?.id
                 }
+                self.updateOpenMainMenu()
             }
         }
     }
 
     private func refreshServeConfig(force: Bool = false) {
+        // A forced read must not settle for a response that predates the change.
+        if force { serveRefresh.invalidate() }
         let now = ProcessInfo.processInfo.systemUptime
         if !force, let last = lastServeRefresh, now - last < 30 { return }
         guard daemonReachable, running, !sleeping, serveRefresh.begin() else { return }
@@ -1146,6 +1151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.serveError = error.localizedDescription
                     self.lastServeRefresh = nil
                 }
+                self.updateOpenMainMenu()
             }
         }
     }
@@ -1261,6 +1267,7 @@ private extension AppDelegate {
                         // route flags as current when the service is unavailable.
                         self.updateIcon()
                     }
+                    self.updateOpenMainMenu()
                 }
                 self.scheduleNextRoutingPoll()
             }
@@ -1483,10 +1490,55 @@ private extension AppDelegate {
     }
 
     @objc func openMainMenu() {
-        refreshStatus()
+        guard openMenu == nil, !menuOpenPending else { return }
+        menuOpenPending = true
+        // A healthy daemon answers within milliseconds. Wait briefly so the menu
+        // opens with current state, but never let a slow daemon hold it back.
+        refreshStatus { [weak self] in self?.queueMainMenu() }
         refreshSleepPrevention()
         refreshRoutingHelper(force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.queueMainMenu() }
+    }
+
+    private func queueMainMenu() {
+        guard menuOpenPending else { return }
+        menuOpenPending = false
+        // Menu tracking started inside a main-queue block would stall that queue,
+        // and every refresh with it, until the menu closes. Start from the run loop.
+        perform(#selector(showMainMenu), with: nil, afterDelay: 0, inModes: [.common])
+    }
+
+    @objc func showMainMenu() {
+        guard !terminating else { return }
         presentMenu(mainMenu)
+    }
+
+    // Apply late results to a menu that is already open. While the pointer or
+    // keyboard is on an item, wait: moving rows then could redirect a click.
+    func updateOpenMainMenu(highlighted: Bool? = nil) {
+        guard openMenu === mainMenu else { return }
+        guard !(highlighted ?? (mainMenu.highlightedItem != nil)) else {
+            openMenuNeedsUpdate = true
+            return
+        }
+        openMenuNeedsUpdate = false
+        let fresh = NSMenu()
+        fresh.autoenablesItems = false
+        populateMainMenu(fresh)
+        guard Self.menuSignature(fresh) != Self.menuSignature(mainMenu) else { return }
+        let items = fresh.items
+        fresh.removeAllItems()
+        mainMenu.removeAllItems()
+        items.forEach { mainMenu.addItem($0) }
+    }
+
+    private static func menuSignature(_ menu: NSMenu) -> [String] {
+        menu.items.flatMap { entry -> [String] in
+            let line = "\(entry.title)|\(entry.state.rawValue)|\(entry.isEnabled)|\(entry.toolTip ?? "")"
+            // Device submenus are filled on demand, so compare only their rows.
+            guard let submenu = entry.submenu, !(submenu is DeviceMenu) else { return [line] }
+            return [line, "{"] + menuSignature(submenu) + ["}"]
+        }
     }
 
     func refreshSleepPrevention() {
@@ -1505,69 +1557,83 @@ private extension AppDelegate {
                 if self.preventSleepEnabled != parsed {
                     self.preventSleepEnabled = parsed
                     self.updateIcon()
-                    if self.openMenu === self.mainMenu, let sleepItem = self.sleepMenuItem {
-                        sleepItem.state = parsed ? .on : .off
-                        sleepItem.image = TrayscaleIcons.symbol(parsed ? "cup.and.saucer.fill" : "cup.and.saucer")
-                    }
+                    self.updateOpenMainMenu()
                 }
             }
         }
     }
 
-    @objc func toggleSleepPrevention() {
+    @objc func toggleSleepPrevention() { setSleepPrevention(!preventSleepEnabled) }
+
+    func setSleepPrevention(_ target: Bool, completion: ((Bool) -> Void)? = nil) {
         guard !terminating, !sleeping, !sleepToggleInFlight else { return }
-        let target = !preventSleepEnabled
         let value = target ? "1" : "0"
         sleepToggleInFlight = true
         sleepStateGeneration += 1
         updateIcon()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var cmdResult = ProcessExecutor.shared.run(
-                executable: "/usr/bin/sudo",
-                arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value],
-                timeout: 5
-            )
-            if !cmdResult.succeeded && !cmdResult.cancelled {
-                let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
-                cmdResult = ProcessExecutor.shared.run(
-                    executable: "/usr/bin/osascript",
-                    arguments: ["-e", script],
-                    timeout: 120
+            func readState() -> Bool? {
+                let result = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
+                return result.succeeded ? SleepPreventionParser.parseSleepDisabled(from: result.stdout) : nil
+            }
+            // Another app may have changed the setting since the last refresh.
+            // Do not ask for administrator access when nothing needs to change.
+            let alreadySet = readState() == target
+            var cmdResult: CommandResult?
+            var observed: Bool? = alreadySet ? target : nil
+            if !alreadySet {
+                var result = ProcessExecutor.shared.run(
+                    executable: "/usr/bin/sudo",
+                    arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value],
+                    timeout: 5
                 )
+                if !result.succeeded && !result.cancelled {
+                    let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
+                    result = ProcessExecutor.shared.run(
+                        executable: "/usr/bin/osascript",
+                        arguments: ["-e", script],
+                        timeout: 120
+                    )
+                }
+                if !result.cancelled { observed = readState() }
+                cmdResult = result
             }
-            let observed: Bool?
-            if !cmdResult.cancelled {
-                let verify = ProcessExecutor.shared.run(executable: "/usr/bin/pmset", arguments: ["-g"], timeout: 5)
-                observed = verify.succeeded ? SleepPreventionParser.parseSleepDisabled(from: verify.stdout) : nil
-            } else {
-                observed = nil
-            }
+            let finalResult = cmdResult
+            let finalState = observed
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
                 self.sleepToggleInFlight = false
-                if let observed {
-                    self.preventSleepEnabled = observed
-                } else if cmdResult.succeeded {
+                let succeeded = finalResult?.succeeded ?? true
+                if let finalState {
+                    self.preventSleepEnabled = finalState
+                } else if succeeded {
                     self.preventSleepEnabled = target
                 }
                 self.updateIcon()
-                if !cmdResult.succeeded {
-                    let errText = cmdResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cmdResult.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
+                self.updateOpenMainMenu()
+                if let result = finalResult, !result.succeeded {
+                    let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !result.cancelled && !SleepPreventionParser.isUserCanceled(errText) {
                         let detail: String
-                        if cmdResult.timedOut {
+                        if result.timedOut {
                             detail = "Timed out waiting for administrator authorization."
                         } else if !errText.isEmpty {
                             detail = errText
                         } else {
-                            detail = "pmset exited with status \(cmdResult.exitCode)."
+                            detail = "pmset exited with status \(result.exitCode)."
                         }
                         self.notify("Sleep Prevention Failed", detail)
                     }
-                } else if let observed, observed != target {
+                } else if let finalState, finalState != target {
                     self.notify("Sleep Prevention Unchanged",
-                                "macOS still reports SleepDisabled=\(observed ? 1 : 0) after running pmset.")
+                                "macOS still reports SleepDisabled=\(finalState ? 1 : 0) after running pmset.")
+                } else if target {
+                    self.notify("Prevent Sleep Is On",
+                                "This Mac stays awake with the lid closed, even after Trayscale quits, until you turn it off.")
+                } else if alreadySet {
+                    self.notify("Prevent Sleep Is Off", "The setting had already been turned off outside Trayscale.")
                 }
+                completion?(succeeded && self.preventSleepEnabled == target)
             }
         }
     }
@@ -1618,8 +1684,7 @@ private extension AppDelegate {
                              #selector(toggleSleepPrevention), enabled: !sleepToggleInFlight,
                              symbol: preventSleepEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
         sleepItem.state = preventSleepEnabled ? .on : .off
-        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Right-click the menu bar icon to toggle."
-        sleepMenuItem = sleepItem
+        sleepItem.toolTip = "Keep system awake even when the lid is closed (pmset disablesleep). Display sleep and screen lock follow macOS defaults. Stays on after Trayscale quits. Right-click the menu bar icon to toggle."
         menu.addItem(sleepItem)
         if let url = authURL {
             menu.addItem(item("Continue Sign In…", #selector(openLogin)))
@@ -2190,7 +2255,27 @@ private extension AppDelegate {
         refreshRoutingHelper(force: true)
     }
     @objc func reconnectWatcher() { watcher?.reconnect(); refreshStatus() }
-    @objc func quitApp() { NSApp.terminate(nil) }
+    @objc func quitApp() {
+        guard preventSleepEnabled, !sleepToggleInFlight, !sleeping else {
+            NSApp.terminate(nil)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Prevent Sleep is still on"
+        alert.informativeText = "This Mac will not sleep, even with the lid closed, until the setting is turned off. Quitting Trayscale does not turn it off."
+        alert.addButton(withTitle: "Turn Off and Quit")
+        alert.addButton(withTitle: "Leave On and Quit")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            // Stay open if the change fails or is declined, so it can be retried.
+            setSleepPrevention(false) { if $0 { NSApp.terminate(nil) } }
+        case .alertSecondButtonReturn: NSApp.terminate(nil)
+        default: break
+        }
+    }
 
     @objc func showLastNotice() {
         guard let notice = lastNotice else { return }
@@ -2199,7 +2284,7 @@ private extension AppDelegate {
 
     @objc func showDiagnostics() {
         var lines = [
-            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.7.0")",
+            "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.8.0")",
             "CLI: \(client.configuration.tailscalePath)",
             "Socket: \(client.configuration.socketPath)",
             "Download Folder: \(downloadDirectory.path)",
@@ -2429,11 +2514,27 @@ private extension AppDelegate {
                 proxyProtocol: editor.selectedProxyProtocol
             )
             let modeLabel = funnel ? "Funnel" : "Serve"
+            if funnel {
+                guard confirmAction(
+                    title: "Make this public on the internet?",
+                    message: "Anyone with the address will be able to reach \(target.trimmingCharacters(in: .whitespacesAndNewlines)) through port \(port), without signing in to your tailnet. It stays public until you turn it off.",
+                    confirmTitle: "Make Public"
+                ) else { return }
+            }
             runControl(args,
                        successTitle: "\(modeLabel) Started",
-                       successMessage: "Configured \(modeLabel) (\(proto.displayName) :\(port) -> \(target.trimmingCharacters(in: .whitespacesAndNewlines))).")
+                       successMessage: "Configured \(modeLabel) (\(proto.displayName) :\(port) -> \(target.trimmingCharacters(in: .whitespacesAndNewlines))).",
+                       confirmEndpoint: { $0.hasBackgroundEndpoint(funnel: funnel, protocolKind: proto, port: port) })
         } catch {
             notify("Invalid Serve Configuration", error.localizedDescription)
+        }
+    }
+
+    @objc func showServeApproval(_ url: NSURL) {
+        if confirmAction(title: "Approval needed",
+                         message: "Your tailnet has not enabled this feature, so the endpoint was not started. Approve it in the browser, then start the endpoint again.",
+                         confirmTitle: "Open Approval Page", style: .informational) {
+            NSWorkspace.shared.open(url as URL)
         }
     }
 
@@ -2661,6 +2762,11 @@ private extension AppDelegate {
     }
 
     @objc func addNewAccount() {
+        guard confirmAction(
+            title: "Add another account?",
+            message: "This Mac disconnects from the current tailnet while you sign in. To go back, choose the previous account from the Account menu. If this Mac user is not an administrator, the new account may need operator access granted from Terminal.",
+            confirmTitle: "Continue"
+        ) else { return }
         runControl(["login"],
                    successTitle: "Account Sign-In Ready",
                    successMessage: "Started sign-in for a new Tailscale account.")
@@ -2768,7 +2874,8 @@ private extension AppDelegate {
     }
 
     func runControl(_ args: [String], successTitle: String, successMessage: String,
-                    routing: RoutingControlMode = .ordinary) {
+                    routing: RoutingControlMode = .ordinary,
+                    confirmEndpoint: ((ServeConfig) -> Bool)? = nil) {
         guard controlToken == nil, !routingCommandInFlight, !terminating, !sleeping else { return }
         let expectedExit = ExitSelection(preferences)
         cancelEgressCheck()
@@ -2823,7 +2930,12 @@ private extension AppDelegate {
                         }
                     } catch { helperError = error.localizedDescription }
                 }
-                return .completed(result, helperResponse, helperError)
+                // The CLI can exit successfully after only printing an approval link.
+                var endpointConfirmed: Bool?
+                if let confirmEndpoint, result.succeeded {
+                    endpointConfirmed = (try? currentClient.serveConfig(cancellation: token)).map(confirmEndpoint)
+                }
+                return .completed(result, helperResponse, helperError, endpointConfirmed: endpointConfirmed)
             }
             DispatchQueue.main.async {
                 guard let self, !self.terminating else { return }
@@ -2855,7 +2967,7 @@ private extension AppDelegate {
                     self.refreshStatus()
                     self.refreshRoutingHelper(force: true)
                     self.explainExitRecovery()
-                case .success(.completed(let result, let helperResponse, let helperError)):
+                case .success(.completed(let result, let helperResponse, let helperError, let endpointConfirmed)):
                     if (args.first == "switch" || args.first == "logout" || args.first == "login") && result.succeeded { self.resetProfileState() }
                     if args.first == "serve" || args.first == "funnel" { self.lastServeRefresh = nil; self.refreshServeConfig(force: true) }
                     if let response = helperResponse { self.applyRoutingResponse(response) }
@@ -2863,7 +2975,14 @@ private extension AppDelegate {
                     self.refreshRoutingHelper(force: true)
                     self.refreshStatus { [weak self] in
                         guard let self else { return }
-                        if result.succeeded {
+                        if confirmEndpoint != nil, endpointConfirmed != true, !result.cancelled,
+                           let url = ServeCommandBuilder.approvalURL(in: result.stdout + "\n" + result.stderr) {
+                            self.notify("Tailnet Approval Needed", "The endpoint was not started. Approve the feature for your tailnet, then start it again.")
+                            // Outside this main-queue block, so refreshes continue behind the alert.
+                            self.perform(#selector(self.showServeApproval(_:)), with: url as NSURL, afterDelay: 0)
+                        } else if result.succeeded, endpointConfirmed == false {
+                            self.notify("Endpoint Not Started", "The command finished, but tailscaled does not list this endpoint. Check that Serve or Funnel is allowed in your tailnet.")
+                        } else if result.succeeded {
                             if let error = helperError {
                                 let detail = routing == .clearExitNode || routing == .disableAfterClear
                                     ? "The daemon accepted the clear request, but helper recovery is unavailable or not confirmed.\n\(error)"
@@ -3292,8 +3411,14 @@ extension AppDelegate {
         else if let device = menu as? DeviceMenu { populateDeviceMenu(device) }
     }
 
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        guard menu === mainMenu, item == nil, openMenuNeedsUpdate else { return }
+        DispatchQueue.main.async { [weak self] in self?.updateOpenMainMenu() }
+    }
+
     func menuDidClose(_ menu: NSMenu) {
         if openMenu === menu { openMenu = nil }
+        if menu === mainMenu { openMenuNeedsUpdate = false }
         updateIcon()
     }
 }
@@ -3319,6 +3444,16 @@ extension AppDelegate {
         mainMenu.autoenablesItems = false
         menuNeedsUpdate(mainMenu)
         return mainMenu
+    }
+
+    // Deliver new state to a menu that is already on screen.
+    func fixtureLateUpdate(status: TailscaleStatus?, highlighted: Bool) {
+        openMenu = mainMenu
+        defer { openMenu = nil }
+        self.status = status
+        daemonReachable = status != nil
+        running = status?.backendState == "Running"
+        updateOpenMainMenu(highlighted: highlighted)
     }
 
     static func fixtureMenuBarIcon(preventSleep: Bool) -> NSImage {

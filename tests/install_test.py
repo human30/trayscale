@@ -125,8 +125,12 @@ elif name == 'plutil':
             for part in args[1].split('.'):
                 value = value[int(part)] if isinstance(value, list) else value[part]
             dest = args[args.index('-o') + 1]
-            if dest == '-': print(value)
+            if dest == '-': print(str(value).lower() if isinstance(value, bool) else value)
             elif dest != '/dev/null': pathlib.Path(dest).write_text(str(value))
+        elif args[0] == '-replace' and args[2] == '-bool':
+            data = load()
+            data[args[1]] = args[3] == 'true'
+            path.write_text(json.dumps(data))
         elif args[0] == '-convert' and args[1] == 'json':
             path.write_text(json.dumps(load()))
         else: fail()
@@ -230,8 +234,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(info["TSTailscaleBinary"], str(self.cli))
         self.assertEqual(info["TSSocketPath"], str(self.good_socket))
         self.assertEqual(info["CFBundleIdentifier"], BUNDLE_ID)
-        self.assertEqual(info["CFBundleShortVersionString"], "2.7.0")
-        self.assertEqual(info["CFBundleVersion"], "2.7.0")
+        self.assertEqual(info["CFBundleShortVersionString"], "2.8.0")
+        self.assertEqual(info["CFBundleVersion"], "2.8.0")
         self.assertEqual(info["LSMinimumSystemVersion"], "13.0")
         self.assertTrue(info["LSUIElement"])
         compile_args = next(args for args in self.calls("xcrun") if "-o" in args)

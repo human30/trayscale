@@ -287,6 +287,16 @@ struct MenuTests {
         expect(AppDelegate.fixtureMenuBarIcon(preventSleep: false).isTemplate == true &&
                AppDelegate.fixtureMenuBarIcon(preventSleep: true).isTemplate == false,
                "menu bar icon switches from template monochrome to colored green when Prevent Sleep is active")
+        let openMenu = app.fixtureMenu(status: status, preferences: prefs, routing: ready)
+        let connectedRow = openMenu.items.first
+        app.fixtureLateUpdate(status: status, highlighted: false)
+        expect(openMenu.items.first === connectedRow, "an unchanged refresh leaves open menu rows in place")
+        app.fixtureLateUpdate(status: stoppedStatus, highlighted: true)
+        expect(openMenu.items.first === connectedRow, "an open menu does not move rows under a highlighted item")
+        app.fixtureLateUpdate(status: stoppedStatus, highlighted: false)
+        expect(openMenu.items.first?.title == "Disconnected · Stopped" &&
+               openMenu.items.filter { $0.title == "Quit Trayscale" }.count == 1,
+               "a late refresh updates the open menu")
         var matchingHelper = ready
         matchingHelper.helperVersion = RouteHelperLocation.helperVersion
         let matchedMenu = app.fixtureMenu(status: status, preferences: prefs, routing: matchingHelper)

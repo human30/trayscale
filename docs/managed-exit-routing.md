@@ -118,7 +118,7 @@ The uninstaller checks that a running daemon has no selected Exit Node, stops on
 | Config, journal, and log | `/Library/Application Support/TrayscaleRouting/` |
 | Local control socket | `/var/run/trayscale-routing/control.sock` |
 
-The root-owned journal and log remain after uninstall. No unrelated routes or directories are removed, and the upstream daemon is not restarted. When cleanup or preparation fails, check **Routing Details…** and `/Library/Application Support/TrayscaleRouting/helper.log`. The log records UTC timestamps, service lifecycle and cleanup results, status transitions, and bounded diagnostics from failed route commands. Idle checks with unchanged status are silent.
+The root-owned journal and log remain after uninstall, with the saved enabled setting cleared so a later install starts disabled. No unrelated routes or directories are removed, and the upstream daemon is not restarted. When cleanup or preparation fails, check **Routing Details…** and `/Library/Application Support/TrayscaleRouting/helper.log`. The log records UTC timestamps, service lifecycle and cleanup results, status transitions, and bounded diagnostics from failed route commands. Idle checks with unchanged status are silent.
 
 ## Validation
 

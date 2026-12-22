@@ -1,3 +1,15 @@
+# Trayscale v2.8.0 validation
+
+Verified on December 22, 2026, on arm64 macOS 27.3 with Tailscale 1.106.7. No separate record was kept for v2.7.0.
+
+- `bash script/test.sh` and `bash install.sh --build-only` passed. New fixtures cover approval links in CLI output, confirmation of started endpoints, updates to an open menu, and clearing the saved routing setting on uninstall.
+- The production menu code ran in a temporary test app against the live daemon. The menu opened within 100 ms showing the current connection and Serve state. While it stayed open, a simulated daemon loss and the following live refresh both updated the visible rows.
+- Read-only LocalAPI calls for status, preferences, profiles, the inbox and the Serve configuration succeeded, as did a peer ping and a routing helper status request.
+
+Not exercised on a live system: starting or stopping Serve and Funnel endpoints, the tailnet approval flow, adding an account, logging out, changing the expanded settings, toggling Prevent Sleep, the quit prompt, and uninstalling or reinstalling the routing helper.
+
+---
+
 # Trayscale v2.6.0 validation
 
 ## Native LocalAPI transport, preflight ordering, lightweight idle architecture, and invariant fuzzing

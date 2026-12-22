@@ -497,6 +497,31 @@ struct CoreTests {
         expect(fgEntry != nil && fgEntry?.isForeground == true,
                "Foreground CLI serve entries are surfaced and marked foreground")
 
+        // Approval links and post-command confirmation
+        let approval = "\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n"
+        expect(ServeCommandBuilder.approvalURL(in: approval)?.absoluteString == "https://login.tailscale.com/f/funnel?node=abc",
+               "approval link is read from CLI output")
+        for output in ["Available on the internet:\n\nhttps://mac.example.ts.net/\n|-- proxy http://127.0.0.1:3000",
+                       "http://login.tailscale.com/f/funnel", "https://login.tailscale.com.example.com/f/funnel",
+                       "https://login.tailscale.com@example.com/f/funnel", ""] {
+            expect(ServeCommandBuilder.approvalURL(in: output) == nil, "other output is not treated as an approval link")
+        }
+        let confirmConfig = try JSONDecoder().decode(ServeConfig.self, from: Data(#"""
+        {"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"TCPForward":"127.0.0.1:22","TerminateTLS":"mac.example.ts.net"}},
+         "Web":{"mac.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}},
+                "mac.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3001"}}}},
+         "AllowFunnel":{"mac.example.ts.net:443":true,"mac.example.ts.net:10000":true},
+         "Foreground":{"s":{"TCP":{"9000":{"HTTPS":true}},"Web":{"mac.example.ts.net:9000":{"Handlers":{"/":{"Text":"x"}}}}}}}
+        """#.utf8))
+        expect(confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .https, port: 443) &&
+               confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .https, port: 8443) &&
+               confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .tlsTerminatedTCP, port: 10000),
+               "started Serve and Funnel endpoints are confirmed")
+        expect(!confirmConfig.hasBackgroundEndpoint(funnel: true, protocolKind: .https, port: 8443) &&
+               !confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .https, port: 9000) &&
+               !confirmConfig.hasBackgroundEndpoint(funnel: false, protocolKind: .tcp, port: 5432),
+               "private, foreground and missing endpoints are not confirmed")
+
         // ServeCommandBuilder validation
         let serveArgs = try ServeCommandBuilder.buildStartArguments(
             funnel: false, protocolKind: .https, port: 8443, mountPath: "api", target: "http://127.0.0.1:3000"

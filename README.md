@@ -1,4 +1,4 @@
-# Trayscale 2.7.0
+# Trayscale 2.8.0
 
 A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscaled` daemon. Control the connection, advertise this Mac as an Exit Node, send or automatically receive Taildrop files, and optionally enable **Managed Exit Routing** with a separate opt-in routing helper. [Managed Exit Routing setup, design, and validation](docs/managed-exit-routing.md)
 
@@ -9,6 +9,14 @@ A native macOS menu bar helper for the open-source `tailscale` CLI and `tailscal
 - **Non-invasive installer**: Does not install or restart `tailscaled`, and does not modify socket permissions or network settings.
 - **Optional routing service**: Both Homebrew and source builds bundle the separate routing helper and its scripts in `Trayscale.app/Contents/Resources/`; ordinary installation does not install or start the root service. Once explicitly installed and enabled, it manages a limited set of macOS routes while leaving the upstream daemon unchanged.
 - **Protocol target**: Verified against official Tailscale `v1.106.3` LocalAPI and CLI contracts.
+
+## What's new in 2.8.0
+
+- **Serve & Funnel** — Create, open, copy, turn off or reset Serve and Funnel endpoints from the menu. Making an endpoint public asks for confirmation. If your tailnet has not enabled the feature, Trayscale links to the approval page instead of reporting that the endpoint started.
+- **More Tailscale settings** — Change Shields Up, Tailscale SSH, subnet routes, hostname, updates and other preferences without Terminal. Adding an account now warns that the current tailnet will disconnect.
+- **Current status when the menu opens** — The menu waits up to 150 ms for a refresh before opening, then applies later results while no item is highlighted.
+- **Prevent Sleep** — The setting stays on after Trayscale quits, so quitting now offers to turn it off. Trayscale also checks the current value first and skips the administrator prompt when nothing needs to change.
+- **Routing helper uninstall** — Reinstalling the helper now starts with managed routing disabled. The helper itself is unchanged and does not need an update.
 
 ## What's new in 2.7.0
 

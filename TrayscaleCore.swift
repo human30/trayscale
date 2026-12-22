@@ -1138,6 +1138,13 @@ struct ServeConfig: Decodable, Equatable {
         entries().contains { !$0.isForeground }
     }
 
+    func hasBackgroundEndpoint(funnel: Bool, protocolKind: ServeProtocol, port: UInt16) -> Bool {
+        entries().contains {
+            !$0.isForeground && $0.serviceName == nil && $0.isFunnel == funnel
+                && $0.protocolKind == protocolKind && $0.port == port
+        }
+    }
+
     private func collectEntries(into list: inout [ServeEntry], defaultHost: String?,
                                 isForeground: Bool, serviceName: String?) {
         let fallbackHost = (defaultHost ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -1263,6 +1270,17 @@ enum ServeCommandBuilder {
         }
         args.append(trimmedTarget)
         return args
+    }
+
+    // The CLI prints this link when a tailnet has not enabled Serve or Funnel.
+    // Only Tailscale's own login host is accepted; endpoint URLs are ignored.
+    static func approvalURL(in output: String) -> URL? {
+        for token in output.split(whereSeparator: \.isWhitespace) {
+            guard let url = URL(string: String(token)), url.scheme == "https",
+                  url.host == "login.tailscale.com", url.user == nil, url.port == nil else { continue }
+            return url
+        }
+        return nil
     }
 
     static func validateHostname(_ raw: String) -> String? {
