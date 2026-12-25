@@ -77,12 +77,21 @@ class RouteHelperInstallerTest(unittest.TestCase):
         self.source_helper = self.resources / "TrayscaleRouteHelper"
         self.source_helper.write_text(HELPER_MOCK)
         self.source_helper.chmod(0o755)
+        # Simulate the old helper's lifetime without probing a real PID or sleeping.
+        for tool, body in {
+            "kill": 'n=$(cat "$MOCK_PID_PROBES" 2>/dev/null || echo 0); '
+                    'echo "$((n+1))" > "$MOCK_PID_PROBES"; [ "$n" -lt "$MOCK_LIVE_PROBES" ]',
+            "sleep": 'exit 0',
+        }.items():
+            stub = self.native / tool
+            stub.write_text("#!/bin/sh\n" + body + "\n")
+            stub.chmod(0o755)
         for name in ("install_route_helper.sh", "uninstall_route_helper.sh"):
             text = (SOURCE_ROOT / "script" / name).read_text()
             text = text.replace("/Library", str(self.library))
             for command in ("id", "uname", "sw_vers", "codesign", "plutil", "stat"):
                 text = text.replace("/usr/bin/" + command, str(self.native / command))
-            for command in ("launchctl", "mv"):
+            for command in ("launchctl", "mv", "kill", "sleep"):
                 text = text.replace("/bin/" + command, str(self.native / command))
             text = text.replace("/usr/sbin/chown", str(self.native / "chown"))
             (self.resources / name).write_text(text)
@@ -226,6 +235,28 @@ class RouteHelperInstallerTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), content)
         self.assertTrue(json.loads(self.launch_state.read_text())["loaded"])
         self.assertEqual(len([args for args in self.calls("launchctl") if args[0] == "bootstrap"]), 2)
+
+    def test_still_exiting_helper_is_not_restarted_or_replaced(self):
+        self.existing_install()
+        before = {p: p.read_bytes() for p in (self.helper, self.daemon, self.config)}
+        probes = self.root / "pid-probes"
+        result = self.invoke(env={"MOCK_HELPER_PID": "4242", "MOCK_PID_PROBES": str(probes),
+                                  "MOCK_LIVE_PROBES": "99"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not exit", result.stderr)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertFalse(any(a[0] == "bootstrap" for a in self.calls("launchctl")))
+        self.assertFalse(json.loads(self.launch_state.read_text())["loaded"])
+
+    def test_exit_in_final_wait_interval_allows_upgrade(self):
+        self.existing_install()
+        probes = self.root / "pid-probes"
+        result = self.invoke(env={"MOCK_HELPER_PID": "4242", "MOCK_PID_PROBES": str(probes),
+                                  "MOCK_LIVE_PROBES": "15"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probes.read_text().strip(), "16")
+        self.assertEqual(self.helper.read_bytes(), self.source_helper.read_bytes())
+        self.assertTrue(json.loads(self.launch_state.read_text())["loaded"])
 
     def test_install_lock_refuses_concurrent_change(self):
         self.existing_install()
