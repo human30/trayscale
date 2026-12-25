@@ -209,6 +209,36 @@ struct MenuTests {
         expect(damaged.items.count == drawer.items.filter(\.isCopy).count &&
                stored.contains { $0.hasPrefix("drawer.unreadable") }, "a damaged list is set aside, not overwritten")
 
+        // Simulate a restored drawer whose index still points to the previous location.
+        let restoredStore = root.appendingPathComponent("restored")
+        let copies = restoredStore.appendingPathComponent("Copies")
+        let id = UUID()
+        let slot = copies.appendingPathComponent(id.uuidString)
+        let restoredFile = slot.appendingPathComponent("copy.txt")
+        try files.createDirectory(at: slot, withIntermediateDirectories: true)
+        try Data("restored".utf8).write(to: restoredFile)
+        let stray = copies.appendingPathComponent(UUID().uuidString)
+        try Data("unrelated".utf8).write(to: stray)
+        let previous = root.appendingPathComponent("previous").appendingPathComponent(id.uuidString)
+        try files.createDirectory(at: previous, withIntermediateDirectories: true)
+        let previousFile = previous.appendingPathComponent("copy.txt")
+        try Data("previous".utf8).write(to: previousFile)
+        let stale = DrawerItem(id: id, path: previousFile.path, bookmark: nil, isCopy: true, isDirectory: false)
+        try JSONEncoder().encode([stale]).write(to: restoredStore.appendingPathComponent("drawer.json"))
+        let restored = FileDrawer(directory: restoredStore)
+        restored.load()
+        expect(restored.items.map(\.path) == [restoredFile.path], "recovery uses the local copy once and ignores stale copy paths")
+        expect(leaves(stray), "recovery leaves unrelated UUID-named files untouched")
+
+        let sibling = slot.appendingPathComponent("another.txt")
+        try Data("keep".utf8).write(to: sibling)
+        restored.remove([id], copies: .delete)
+        wait { !leaves(restoredFile) }
+        expect(!leaves(restoredFile) && leaves(sibling) && leaves(previousFile), "removing a copy deletes only the selected file")
+        let remaining = FileDrawer(directory: restoredStore)
+        remaining.load()
+        expect(remaining.items.map(\.path) == [sibling.path], "a remaining file can still be recovered after removal")
+
         // Sending
         let workspace = root.appendingPathComponent("work")
         let run: (String, [String]) -> CommandResult = { ProcessExecutor.shared.run(executable: $0, arguments: $1, timeout: 20) }
