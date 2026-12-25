@@ -16,6 +16,14 @@ struct DrawerItem: Codable, Equatable {
 
     var name: String { (path as NSString).lastPathComponent }
     var url: URL { URL(fileURLWithPath: path, isDirectory: isDirectory) }
+
+    // A saved absolute path can belong to an older installation of the drawer.
+    func copyURL(in copies: URL) -> URL? {
+        guard isCopy, !name.isEmpty, name != ".", name != "..", !name.contains("\0") else { return nil }
+        let folder = copies.appendingPathComponent(id.uuidString, isDirectory: true)
+        let local = folder.appendingPathComponent(name, isDirectory: isDirectory)
+        return local.path == path ? local : nil
+    }
 }
 
 final class DrawerBatch: NSObject {
@@ -124,7 +132,7 @@ final class FileDrawer {
         let files = FileManager.default
         if let data = try? Data(contentsOf: indexURL) {
             if let saved = try? JSONDecoder().decode([DrawerItem].self, from: data) {
-                items = saved
+                items = saved.filter { !$0.isCopy || $0.copyURL(in: copiesURL) != nil }
             } else {
                 // Keep the unreadable list for inspection. Copies are recovered below.
                 try? files.moveItem(at: indexURL, to: directory.appendingPathComponent("drawer.unreadable-\(UUID().uuidString).json"))
@@ -132,17 +140,25 @@ final class FileDrawer {
         }
         // A copy may be the only one that exists, so an unlisted copy returns to the
         // drawer instead of being deleted.
-        let known = Set(items.filter(\.isCopy).map { ($0.path as NSString).deletingLastPathComponent })
-        for folder in (try? files.contentsOfDirectory(at: copiesURL, includingPropertiesForKeys: nil)) ?? [] {
-            guard let id = UUID(uuidString: folder.lastPathComponent), !known.contains(folder.path) else { continue }
-            let contents = ((try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
-                .filter { $0.lastPathComponent != ".DS_Store" }
-            guard let file = contents.first else { try? files.removeItem(at: folder); continue }
+        var known = Set(items.map(\.id))
+        let folders = Self.isRealDirectory(copiesURL)
+            ? (try? files.contentsOfDirectory(at: copiesURL, includingPropertiesForKeys: nil)) : nil
+        for folder in folders ?? [] {
+            guard let id = UUID(uuidString: folder.lastPathComponent), !known.contains(id),
+                  Self.isRealDirectory(folder),
+                  let contents = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey]),
+                  let file = contents.first(where: { $0.lastPathComponent != ".DS_Store" }) else { continue }
+            known.insert(id)
             let isDirectory = (try? file.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
             items.append(DrawerItem(id: id, path: file.path, bookmark: nil, isCopy: true, isDirectory: isDirectory))
         }
         refresh()
         onChange?()
+    }
+
+    nonisolated private static func isRealDirectory(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.type] as? FileAttributeType) == .typeDirectory
     }
 
     private func save() {
@@ -172,7 +188,7 @@ final class FileDrawer {
                     continue
                 }
                 var stale = false
-                if let bookmark = item.bookmark,
+                if !item.isCopy, let bookmark = item.bookmark,
                    let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                                       relativeTo: nil, bookmarkDataIsStale: &stale),
                    FileManager.default.fileExists(atPath: url.path), !url.path.contains("/.Trash") {
@@ -339,15 +355,19 @@ final class FileDrawer {
         missing.subtract(gone)
         save()
         onChange?()
-        let copies = removable.filter(\.isCopy)
+        let root = copiesURL
+        let copies = removable.compactMap { $0.copyURL(in: root) }
         io.async { [weak self] in
-            for item in copies {
-                let folder = item.url.deletingLastPathComponent()
-                if disposal == .trash, FileManager.default.fileExists(atPath: item.path) {
-                    // If this fails the copy stays on disk and returns at the next launch.
-                    guard (try? FileManager.default.trashItem(at: item.url, resultingItemURL: nil)) != nil else { continue }
+            for copy in copies {
+                let folder = copy.deletingLastPathComponent()
+                guard Self.isRealDirectory(root), Self.isRealDirectory(folder) else { continue }
+                if disposal == .trash {
+                    _ = try? FileManager.default.trashItem(at: copy, resultingItemURL: nil)
+                } else {
+                    try? FileManager.default.removeItem(at: copy)
                 }
-                try? FileManager.default.removeItem(at: folder)
+                // Never remove siblings or a copy that could not be moved to the Trash.
+                _ = rmdir(folder.path)
             }
             DispatchQueue.main.async { self?.refresh() }
         }
