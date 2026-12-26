@@ -69,7 +69,7 @@ elif name == 'launchctl':
         state = json.loads(state_file.read_text()) if state_file.exists() else {'loaded': False, 'bootstraps': 0}
         if args[0] == 'print':
             if not state['loaded']: fail()
-            print('pid = 0')
+            print('pid = ' + os.environ.get('MOCK_HELPER_PID', '0'))
         elif args[0] == 'bootout':
             if os.environ.get('MOCK_FAIL_BOOTOUT'): fail()
             state['loaded'] = False

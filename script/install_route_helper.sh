@@ -147,7 +147,9 @@ stop_job() {
             /bin/kill -0 "$pid" 2>/dev/null || return 0
             /bin/sleep 1
         done
-        printf '%s\n' 'Helper did not exit; keeping recovery files and refusing replacement.' >&2
+        # The process may have exited during the final sleep.
+        /bin/kill -0 "$pid" 2>/dev/null || return 0
+        printf 'Helper (PID %s) did not exit; inspect it before retrying.\n' "$pid" >&2
         return 1
     fi
 }
@@ -239,8 +241,10 @@ fi
 
 # Everything that can be built and validated is ready before stopping the old
 # service. Only our own job is stopped, and replacement paths are fixed.
-TX_ACTIVE=1
+# A successful bootout can leave the old process running briefly. Never
+# bootstrap a second instance from rollback if shutdown was not confirmed.
 stop_job || fail 'Failed to stop the old routing helper safely.'
+TX_ACTIVE=1
 PUBLISHED_HELPER=1
 /bin/mv -f "$STAGE_DIR/new-helper" "$HELPER_PATH"
 if [ "$HAD_CONFIG" -eq 0 ]; then
